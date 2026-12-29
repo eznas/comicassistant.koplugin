@@ -622,6 +622,13 @@ function ComicAssistant:applyPanThreshold()
     end
 end
 
+local function inRatioZone(x, y, zone)
+    if not zone or not x or not y then return false end
+    local w, h = Screen:getWidth(), Screen:getHeight()
+    return x >= zone.x * w and x <= (zone.x + zone.w) * w
+       and y >= zone.y * h and y <= (zone.y + zone.h) * h
+end
+
 function ComicAssistant:registerComicTouchZones()
     local right_edge = G_defaults and G_defaults:readSetting("DSWIPE_ZONE_RIGHT_EDGE")
         or { x = 7 / 8, y = 0, w = 1 / 8, h = 1 }
@@ -653,6 +660,33 @@ function ComicAssistant:registerComicTouchZones()
     }
 
     self.ui:registerTouchZones({
+        -- 顶部下滑呼出 KOReader 系统菜单：activate_menu="swipe" 时最高优先级，
+        -- 直接复用 ReaderMenu:onSwipeShowMenu，彻底避开全屏拖动 zone 与 DepGraph 顺序竞争。
+        {
+            id = "comicassistant_menu_swipe",
+            ges = "swipe",
+            screen_zone = {
+                ratio_x = 0, ratio_y = 0, ratio_w = 1, ratio_h = 1 / 5,
+            },
+            overrides = {
+                "comicassistant_drag_swipe", "comicassistant_drag_pan",
+                "comicassistant_rotate_down", "comicassistant_rotate_up",
+                "comicassistant_swipe_full_refresh", "readermenu_swipe",
+                "readermenu_ext_swipe", "paging_swipe", "rolling_swipe",
+            },
+            handler = function(ges)
+                if G_reader_settings:readSetting("activate_menu") ~= "swipe" then return false end
+                if ges.direction ~= "south" then return false end
+                local menu = self.ui.menu
+                if not menu or not menu.onSwipeShowMenu then return false end
+                local p = ges.start_pos or ges.pos
+                if p then
+                    local right = G_defaults and G_defaults:readSetting("DSWIPE_ZONE_RIGHT_EDGE")
+                    if inRatioZone(p.x, p.y, right) then return false end -- 右侧旋转优先
+                end
+                return menu:onSwipeShowMenu(ges)
+            end,
+        },
         {
             id = "comicassistant_rotate_down",
             ges = "swipe",
@@ -736,13 +770,6 @@ function ComicAssistant:registerComicTouchZones()
             handler = function(ges) return self:onSwipeFullRefresh(ges) end,
         },
     })
-end
-
-local function inRatioZone(x, y, zone)
-    if not zone or not x or not y then return false end
-    local w, h = Screen:getWidth(), Screen:getHeight()
-    return x >= zone.x * w and x <= (zone.x + zone.w) * w
-       and y >= zone.y * h and y <= (zone.y + zone.h) * h
 end
 
 local BOTTOM_FIFTH_ZONE = { x = 0, y = 4 / 5, w = 1, h = 1 / 5 }
@@ -849,6 +876,10 @@ end
 
 function ComicAssistant:onDragPan(ges)
     if self:tryBottomPullFullRefresh(ges) then return true end
+    if self:skipSystemGestureZone(ges, "onDragPan") then
+        self._drag_dx, self._drag_dy = nil, nil
+        return false
+    end
     local dx = ges.relative and ges.relative.x or 0
     local dy = ges.relative and ges.relative.y or 0
     self:_diag("onDragPan called, rel=" .. dx .. "," .. dy)
@@ -890,31 +921,33 @@ function ComicAssistant:onDragPanRelease(ges)
     return true
 end
 
--- 判断坐标是否落在 KOReader 的某个比例区域内
+-- 起点落在系统手势区（右侧旋转、顶/底菜单角区、底部配置角区）时放行原生，
+-- 避免全屏拖动 zone 吞掉 activate_menu="swipe" 的顶部下拉菜单手势（186 实测坑）。
+function ComicAssistant:skipSystemGestureZone(ges, tag)
+    local p = ges.start_pos or ges.pos
+    if not p then return false end
+    local right = G_defaults and G_defaults:readSetting("DSWIPE_ZONE_RIGHT_EDGE")
+    if inRatioZone(p.x, p.y, right) then
+        self:_diag(tag .. ": skip right edge (rotate)")
+        return true
+    end
+    for _, key in ipairs({ "DTAP_ZONE_MENU", "DTAP_ZONE_MENU_EXT",
+                           "DTAP_ZONE_CONFIG", "DTAP_ZONE_CONFIG_EXT" }) do
+        local z = G_defaults and G_defaults:readSetting(key)
+        if inRatioZone(p.x, p.y, z) then
+            self:_diag(tag .. ": skip menu corner " .. key)
+            return true
+        end
+    end
+    return false
+end
+
 function ComicAssistant:onDragSwipe(ges)
     if self:onSwipeFullRefresh(ges) then return true end
     self._bottom_pull_fr_done = nil
     self:_diag("onDragSwipe called")
     if not self:dragPanActive() then return false end
-    -- 放行系统手势区域：右侧旋转、顶/底菜单角区、底部配置角区。
-    -- 用起点判断；这些区域本应被对应 zone 先消费，但 DepGraph 顺序不保证，
-    -- 故主动放行，避免吞掉旋转/菜单手势（回归修复）。
-    local p = ges.start_pos or ges.pos
-    if p then
-        local right = G_defaults and G_defaults:readSetting("DSWIPE_ZONE_RIGHT_EDGE")
-        if inRatioZone(p.x, p.y, right) then
-            self:_diag("onDragSwipe: skip right edge (rotate)")
-            return false
-        end
-        for _, key in ipairs({ "DTAP_ZONE_MENU", "DTAP_ZONE_MENU_EXT",
-                               "DTAP_ZONE_CONFIG", "DTAP_ZONE_CONFIG_EXT" }) do
-            local z = G_defaults and G_defaults:readSetting(key)
-            if inRatioZone(p.x, p.y, z) then
-                self:_diag("onDragSwipe: skip menu corner " .. key)
-                return false
-            end
-        end
-    end
+    if self:skipSystemGestureZone(ges, "onDragSwipe") then return false end
     -- 方向分流：左右滑=翻页，放行原生；上下滑=拖动视图
     local sdx, sdy = 0, 0
     if ges.start_pos and ges.pos then

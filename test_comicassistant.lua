@@ -260,8 +260,18 @@ end
 do
     local inst, ui, events = newInstance()
     inst:registerComicTouchZones()
-    assert(#ui.zones == 8, "should register 8 touch zones")
-    local down, up = ui.zones[1], ui.zones[2]
+    assert(#ui.zones == 9, "should register 9 touch zones")
+    local menu_z, down, up = ui.zones[1], ui.zones[2], ui.zones[3]
+    assert(menu_z.id == "comicassistant_menu_swipe", "menu swipe zone first (highest priority)")
+    local menu_calls = 0
+    ui.menu.onSwipeShowMenu = function(_, ges) menu_calls = menu_calls + 1; return true end
+    SAVED.activate_menu = "swipe"
+    assert(menu_z.handler({ direction = "south", start_pos = { x = 300, y = 100 }, pos = { x = 300, y = 300 } }) == true)
+    assert(menu_calls == 1, "top swipe down calls ReaderMenu:onSwipeShowMenu")
+    assert(menu_z.handler({ direction = "north", start_pos = { x = 300, y = 100 } }) == false, "top swipe up ignored")
+    SAVED.activate_menu = "tap"
+    assert(menu_z.handler({ direction = "south", start_pos = { x = 300, y = 100 } }) == false, "tap activation ignores menu zone")
+    SAVED.activate_menu = nil
 
     SAVED.comicassistant_rotate_down = nil
     assert(down.handler({ direction = "north" }) == false, "down zone ignores north")
@@ -290,6 +300,13 @@ do
     -- 水平 pan 放行翻页，不记录
     assert(inst:onDragPan({ relative = { x = 100, y = 10 } }) == false, "horizontal pan must fall through")
     assert(inst._drag_dy == nil, "horizontal pan must clear recorded displacement")
+    -- 顶部菜单角区/右侧旋转区/底部配置角区的 pan 必须放行原生（activate_menu=swipe 呼出菜单）
+    assert(inst:onDragPan({ start_pos = { x = 500, y = 100 }, relative = { x = 0, y = 120 } }) == false,
+           "top menu corner pan must fall through to ReaderMenu")
+    assert(inst:onDragPan({ start_pos = { x = 950, y = 900 }, relative = { x = 0, y = 120 } }) == false,
+           "right edge pan must fall through to rotate")
+    assert(inst:onDragPan({ start_pos = { x = 500, y = 1800 }, relative = { x = 0, y = -120 } }) == false,
+           "bottom config corner pan must fall through")
     assert(inst:onDragPan({ relative = { x = 20, y = 120 } }) == true)
     -- onPanRelease 一次性移动视图：手指向下拖 → visible_area 上移（取负），x 不动
     assert(inst:onDragPanRelease({ pos = { x = 0, y = 0 } }) == true)
