@@ -1,7 +1,7 @@
 -- 漫画助手自检：桩掉 KOReader 模块，验证横屏 0.1 步长缩放、视图位置保持、横屏记忆、开关与方向映射
 -- 运行：luajit test_comicassistant.lua（在插件目录内）
 
-local SAVED = {}
+local SAVED = { language = "zh_CN" } -- 菜单文案断言按中文界面，双语切换在末尾单独测
 local SCREEN_MODE = 0
 
 G_reader_settings = {
@@ -561,6 +561,9 @@ do
 
     -- 张开：关闭拼页 + 发旋转事件（横→竖）
     ev_before = #events
+    ui.zooming.zoom_called = false
+    SAVED.comicassistant_system_zoom_mode = "page"
+    SAVED.comicassistant_system_zoom_factor = 1.5
     assert(inst:onSpreadGesture({ ges = "spread" }) == true)
     assert(inst._spread_on == false, "spread gesture must turn spread off")
     assert(events[ev_before + 1].name == "IterateRotation" and events[ev_before + 1].arg == true, "spread must rotate to portrait (CCW)")
@@ -630,9 +633,12 @@ do
     assert(inst:onSpreadGesture({ ges = "pinch" }) == true, "pinch enters spread")
     assert(SAVED.comicassistant_system_zoom_mode == "page", "must capture portrait system zoom mode on spread enter")
     assert(math.abs(SAVED.comicassistant_system_zoom_factor - 1.5) < 1e-9, "must capture portrait system zoom factor")
-    -- 退出拼页回竖屏
+    -- 退出拼页回竖屏（桩不真的改屏，补发 SetRotationMode 模拟旋转广播）
     SCREEN_MODE = 1
     assert(inst:onSpreadGesture({ ges = "spread" }) == true, "spread exits spread")
+    ui.zooming.zoom_called = false
+    SCREEN_MODE = 0
+    inst:onSetRotationMode(0)
     assert(ui.zooming.zoom_mode == "page", "portrait must restore captured mode")
     assert(math.abs(ui.zooming.kopt_zoom_factor - 1.5) < 1e-9, "portrait must restore captured factor")
     assert(ui.zooming.zoom_called, "portrait restore must force setZoom")
@@ -1057,15 +1063,15 @@ end
 
 -- 双语菜单：非中文界面语言自动切英文
 do
+    local bi = newInstance()
     local menu_items = {}
     SAVED.language = "en"
-    inst:addToMainMenu(menu_items)
+    bi:addToMainMenu(menu_items)
     assert(menu_items.comicassistant.text == "Comic Assistant", "English main menu title")
-    assert(menu_items.comicassistant.sub_item_table[1].text:find("Auto grayscale"), "English submenu item")
+    assert(menu_items.comicassistant.sub_item_table[1].text:find("Real%-time auto grayscale"), "English submenu item")
     SAVED.language = "zh_CN"
-    inst:addToMainMenu(menu_items)
+    bi:addToMainMenu(menu_items)
     assert(menu_items.comicassistant.text == "漫画助手", "Chinese main menu title")
-    SAVED.language = nil
 end
 
 print("comicassistant self-check: all assertions passed")
