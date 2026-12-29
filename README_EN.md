@@ -1,0 +1,51 @@
+# Comic Assistant (comicassistant.koplugin)
+
+A KOReader plugin for reading comics and manga. Runs entirely at runtime, modifies no system files, and can be uninstalled completely by deleting the plugin directory.
+
+## Features
+
+- **Real-time auto grayscale (black-level correction)**: computes the black point per page using the KCC autolevel algorithm (max of the dark-tone mode and the 8th percentile) to turn washed-out ink into pure black, with adjustable strength.
+- **Real-time sharpening (line enhancement)**: 3x3 cross unsharp mask with 10 levels from 50% to 500% (default 200%), accelerated by a C/NEON native library with automatic fallback to pure Lua.
+- **Enhanced page cache**: pages with auto grayscale/sharpening applied are cached as tiles in KOReader's DocCache, so revisiting a page requires no recomputation.
+- **Right-edge swipe to rotate**: pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise.
+- **Landscape pinch zoom**: remembers the landscape zoom level and restores the system setting when returning to portrait.
+- **Landscape single-finger drag**: vertical drag pans the view with no redraw during the drag and a single refresh on release.
+- **Pinch to stitch spreads**: in landscape mode, renders the current page and the previous page, scans pixels to trim page margins, and seamlessly combines them into one spread. Supports reading order (right-to-left for Japanese manga / left-to-right) and advances one spread per page turn.
+- **Bottom 1/5 pull-down full refresh**: clears e-ink ghosting (works with both fast swipe and slow pan).
+- **Master switch**: "Tools -> Comic Assistant" checkbox in the main menu.
+
+## Screenshots
+
+Real-device comparison on Kobo Daylight (186), same page p72: left = original rendering with the plugin off, right = real-time auto grayscale + sharpening on.
+
+![Before/after comparison](docs/compare_before_after.png)
+
+Pinch-to-stitch spread screenshot (rotated clockwise to landscape reading orientation):
+
+![Stitched spread](docs/screen_current.png)
+
+## Installation
+
+Extract the zip into `koreader/plugins/` (the zip already contains the `comicassistant.koplugin` directory) and restart KOReader.
+
+Three precompiled native ABI libraries are included: `lib/armv7_hardfp` (Kobo), `lib/armv7_softfp` (Kindle), and `lib/x86_64` (emulator). The library is selected automatically at runtime by ABI; if none matches, the plugin falls back to the pure Lua implementation.
+
+## Compatibility
+
+Tested with KOReader v2026.07.2 on a Kobo Daylight (186, i.MX6 Cortex-A9, 8bpp). Only applies to 8-bit grayscale framebuffers and paginated documents (CBZ/PDF, etc.); reflowable documents such as EPUB and color screens are skipped automatically.
+
+## Building the native library from source
+
+```bash
+bash build_native.sh
+```
+
+Self-test:
+
+```bash
+luajit test_comicassistant.lua
+```
+
+## License
+
+AGPL-3.0

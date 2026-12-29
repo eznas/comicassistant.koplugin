@@ -1,5 +1,7 @@
 # 漫画助手 (comicassistant.koplugin)
 
+[English](README_EN.md)
+
 KOReader 漫画阅读辅助插件，纯运行时实现，不修改系统文件；删除插件目录即可完全卸载。
 
 ## 功能
