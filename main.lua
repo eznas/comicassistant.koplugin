@@ -1038,14 +1038,6 @@ function ComicAssistant:restoreSystemZoom()
     local mode = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_MODE)
     if not mode then return end
     local factor = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_FACTOR)
-    -- 旋转后 ReaderZooming.rotation / dimen 可能尚未同步，setZoom() 会按旧方向算缩放；
-    -- 先同步这两个值，避免竖屏恢复出横屏的 zoom，造成页宽误差、一页翻两次。
-    if zooming.rotation ~= Screen:getRotationMode() then
-        zooming.rotation = Screen:getRotationMode()
-    end
-    if zooming.dimen and self.ui.dimen then
-        zooming.dimen = self.ui.dimen
-    end
     self.ui:handleEvent(Event:new("SetZoomPan", {
         zoom_mode = mode,
         kopt_zoom_factor = factor or zooming.kopt_zoom_factor or 1,
@@ -1156,6 +1148,15 @@ end
 function ComicAssistant:onSetRotationMode(mode)
     -- 旋转时重算拖动阈值（横屏降低、竖屏恢复），不受缩放相关 early return 影响
     self:applyPanThreshold()
+    -- 旋转广播时 ReaderZooming.rotation/dimen 可能尚未同步，setZoom() 会按旧方向算缩放；
+    -- 先同步，避免竖屏恢复出横屏的 zoom 造成页宽误差、一页翻两次。
+    local zooming = self.ui.zooming
+    if zooming and mode ~= nil then
+        zooming.rotation = mode
+    end
+    if zooming and zooming.dimen and self.ui.dimen then
+        zooming.dimen = self.ui.dimen
+    end
     -- 拼页模式由 drawSpreadPages 自己算 zoom，跳过缩放恢复
     if self._spread_on then return end
     -- 横屏用插件记忆比例，竖屏恢复系统缩放设置（仅限分页文档且双指缩放已启用）
