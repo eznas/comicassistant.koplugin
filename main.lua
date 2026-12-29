@@ -777,6 +777,29 @@ function ComicAssistant:registerComicTouchZones()
             overrides = { "paging_swipe", "rolling_swipe" },
             handler = function(ges) return self:onDragSwipe(ges) end,
         },
+        -- 漫画不需要长按选词/OCR 复制：分页文档下吞掉系统长按手势，
+        -- 避免拖动稍慢时触发 OCR；流式文档（EPUB）与总开关关闭时回落原生。
+        {
+            id = "comicassistant_block_hold",
+            ges = "hold",
+            screen_zone = fullscreen_zone,
+            overrides = { "readerhighlight_hold" },
+            handler = function(ges) return self:blockHold(ges) end,
+        },
+        {
+            id = "comicassistant_block_hold_release",
+            ges = "hold_release",
+            screen_zone = fullscreen_zone,
+            overrides = { "readerhighlight_hold_release" },
+            handler = function(ges) return self:blockHold(ges) end,
+        },
+        {
+            id = "comicassistant_block_hold_pan",
+            ges = "hold_pan",
+            screen_zone = fullscreen_zone,
+            overrides = { "readerhighlight_hold_pan" },
+            handler = function(ges) return self:blockHold(ges) end,
+        },
         -- 屏幕下方 1/5 下拉全刷（y=4/5..1，全宽）：与右侧旋转区用起点坐标分流，
         -- 避开所有 tap/进度条竞争；下拉由本 zone 优先消费，上滑/其他方向回落原生。
         {
@@ -964,6 +987,13 @@ function ComicAssistant:skipSystemGestureZone(ges, tag)
         end
     end
     return false
+end
+
+-- 漫画分页文档下屏蔽系统长按选词/OCR 复制；返回 true 消费手势（不触发 ReaderHighlight）。
+function ComicAssistant:blockHold()
+    if not masterEnabled() or not self.ui.paging then return false end
+    self:_diag("block system hold (OCR/text selection)")
+    return true
 end
 
 function ComicAssistant:onDragSwipe(ges)

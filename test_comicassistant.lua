@@ -261,7 +261,7 @@ end
 do
     local inst, ui, events = newInstance()
     inst:registerComicTouchZones()
-    assert(#ui.zones == 9, "should register 9 touch zones")
+    assert(#ui.zones == 12, "should register 12 touch zones")
     local menu_z, down, up = ui.zones[1], ui.zones[2], ui.zones[3]
     assert(menu_z.id == "comicassistant_menu_swipe", "menu swipe zone first (highest priority)")
     local menu_calls = 0
@@ -571,6 +571,29 @@ do
     for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
     ui.view:drawSinglePage({}, 0, 0)
     assert(#ui.view._draws == 1 and ui.view._draws[1].orig, "spread off → original single page")
+end
+
+-- 14b) 漫画分页文档屏蔽系统长按选词/OCR，流式文档与总开关关闭时回落
+do
+    local inst, ui = newInstance()
+    inst:registerComicTouchZones()
+    local hold_zones = {}
+    for _, z in ipairs(ui.zones) do
+        if z.ges == "hold" or z.ges == "hold_release" or z.ges == "hold_pan" then
+            hold_zones[z.ges] = z
+        end
+    end
+    assert(hold_zones.hold and hold_zones.hold_release and hold_zones.hold_pan, "hold zones registered")
+    assert(hold_zones.hold.handler() == true, "paging doc consumes hold")
+    assert(hold_zones.hold_release.handler() == true, "paging doc consumes hold_release")
+    assert(hold_zones.hold_pan.handler() == true, "paging doc consumes hold_pan")
+    SAVED.comicassistant_master = false
+    assert(hold_zones.hold.handler() == false, "master off falls through to native hold")
+    SAVED.comicassistant_master = true
+    local ui2 = newInstance()
+    ui2.ui.paging = false -- EPUB
+    local inst2 = setmetatable({ ui = ui2.ui }, { __index = inst })
+    assert(inst2:blockHold() == false, "reflowable doc falls through to native hold")
 end
 
 -- 15) 普通横屏翻页：临时清零 zoom_overlap 让每次平移整屏，调用后恢复
