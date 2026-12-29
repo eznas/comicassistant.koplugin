@@ -1,0 +1,983 @@
+-- 漫画助手自检：桩掉 KOReader 模块，验证横屏 0.1 步长缩放、视图位置保持、横屏记忆、开关与方向映射
+-- 运行：luajit test_comicassistant.lua（在插件目录内）
+
+local SAVED = {}
+local SCREEN_MODE = 0
+
+G_reader_settings = {
+    readSetting = function(_, k) return SAVED[k] end,
+    saveSetting = function(_, k, v) SAVED[k] = v end,
+}
+local DEFAULT_ZONES = {
+    DSWIPE_ZONE_RIGHT_EDGE = { x = 7 / 8, y = 0, w = 1 / 8, h = 1 },
+    DTAP_ZONE_MENU = { x = 0, y = 0, w = 1, h = 1 / 8 },
+    DTAP_ZONE_MENU_EXT = { x = 1 / 4, y = 0, w = 2 / 4, h = 1 / 5 },
+    DTAP_ZONE_CONFIG = { x = 0, y = 7 / 8, w = 1, h = 1 / 8 },
+    DTAP_ZONE_CONFIG_EXT = { x = 1 / 4, y = 4 / 5, w = 2 / 4, h = 1 / 5 },
+}
+G_defaults = {
+    readSetting = function(_, key) return DEFAULT_ZONES[key] end,
+}
+
+local GD = { PAN_THRESHOLD = 35 }  -- 模拟 GestureDetector（原生 35dp）
+local DEVICE_STUB = {
+    screen = {
+        getRotationMode = function() return SCREEN_MODE end,
+        getDPI = function() return 160 end,
+        getWidth = function() return 1000 end,
+        getHeight = function() return 2000 end,
+    },
+    input = { gesture_detector = GD },
+}
+package.preload["device"] = function()
+    return DEVICE_STUB
+end
+package.preload["ui/event"] = function()
+    return { new = function(_, name, arg1, arg2) return { name = name, arg = arg1, arg2 = arg2, orig = arg2 } end }
+end
+local DIRTIES = {}
+package.preload["ui/uimanager"] = function()
+    return { setDirty = function(_, region, mode) DIRTIES[#DIRTIES + 1] = { region, mode } end }
+end
+package.preload["ui/geometry"] = function()
+    return { new = function(_, o) return o or {} end }
+end
+package.preload["ui/widget/container/widgetcontainer"] = function()
+    local WC = {}
+    WC.__index = WC
+    function WC:extend(o)
+        o = o or {}
+        o.__index = o
+        return o
+    end
+    return WC
+end
+package.preload["logger"] = function()
+    return { info = function() end, warn = function() end }
+end
+package.preload["gettext"] = function()
+    return function(s) return s end
+end
+
+local ComicAssistant = dofile("main.lua")
+local meta = dofile("_meta.lua")
+
+assert(type(meta.version) == "string" and #meta.version > 0, "meta version missing")
+
+-- 模拟 Geom：offsetWithin 把 visible_area 钳制在 page_area 内
+local function offsetWithin(va, pa, dx, dy)
+    va.x = va.x + dx
+    va.y = va.y + dy
+    if va.x < pa.x then va.x = pa.x end
+    if va.y < pa.y then va.y = pa.y end
+    if va.x + va.w > pa.x + pa.w then va.x = pa.x + pa.w - va.w end
+    if va.y + va.h > pa.y + pa.h then va.y = pa.y + pa.h - va.h end
+end
+
+local function newInstance()
+    local events = {}
+    local pans = {}
+    local zooming = {
+        zoom = 1,
+        kopt_zoom_factor = 1,
+        zoom_overlap_h = 40,
+        zoom_overlap_v = 40,
+        zoom_mode = "contentwidth",
+        getNumberOf = function() return 1 end,
+        -- 模拟 getZoom 返回 zoom, zoom_w, zoom_h（一页一屏高 → 两屏 factor=2）
+        getZoom = function() return nil, 1, 1 end,
+        current_page = 1,
+        setZoom = function(self) self.zoom_called = true end,
+    }
+    local draws = {}
+    local doc = {
+        getNextPage = function(_, p) return p < 10 and p + 1 or 0 end,
+        getPrevPage = function(_, p) return p > 1 and p - 1 or 0 end,
+        getPageCount = function() return 10 end,
+        getPageDimensions = function(_, p, zoom) return { w = 800 * zoom, h = 1200 * zoom } end,
+        drawPage = function(_, target, px, py, rect, pageno, zoom)
+            draws[#draws + 1] = { px = px, py = py, w = rect.w, h = rect.h, page = pageno, zoom = zoom }
+        end,
+    }
+    local view = {
+        -- 初始：page 0..2000 宽，可视窗 0..800（中心在页首 20%）
+        visible_area = { x = 0, y = 0, w = 800, h = 600 },
+        page_area = { x = 0, y = 0, w = 2000, h = 2000 },
+        page_scroll = false,
+        dimen = { w = 800, h = 1200 },
+        document = doc,
+        state = { page = 1, zoom = 1, rotation = 0, gamma = 1, saturation = 1,
+                  offset = { x = 0, y = 0 } },
+        drawSinglePage = function() draws[#draws + 1] = { orig = true } end,  -- 桩，稍后由 installSpreadHook 包装
+    }
+    view._draws = draws
+    function view:PanningUpdate(dx, dy)
+        pans[#pans + 1] = { dx, dy }
+        offsetWithin(self.visible_area, self.page_area, dx, dy)
+    end
+    local goto_calls = {}
+    local paging = {
+        current_page = 1,
+        number_of_pages = 10,
+        onGotoViewRel = function(_, diff)
+            goto_calls[#goto_calls + 1] = { native = diff, overlap_h = zooming.zoom_overlap_h }
+        end,
+        setPagePosition = function() end,
+        _gotoPage = function(_, page)
+            goto_calls[#goto_calls + 1] = { target = page }
+            view.state.page = page
+        end,
+    }
+    local ui = {
+        paging = paging,
+        zooming = zooming,
+        view = view,
+        handleEvent = function(_, ev)
+            events[#events + 1] = ev
+            if ev.name == "SetZoomMode" then zooming.zoom_mode = ev.arg end
+            if ev.name == "SetZoomPan" and ev.arg and ev.arg.kopt_zoom_factor then
+                zooming.kopt_zoom_factor = ev.arg.kopt_zoom_factor
+                -- 模拟 recalculate + 重绘：缩放后 page_area 随比例放大，visible_area 回到页首
+                view.page_area.w = 2000 * ev.arg.kopt_zoom_factor
+                view.page_area.h = 2000 * ev.arg.kopt_zoom_factor
+                view.visible_area.x = view.page_area.x
+                view.visible_area.y = view.page_area.y
+            end
+            return true
+        end,
+        menu = { registerToMainMenu = function() end,
+                 onCloseReaderMenu = function() end },
+    }
+    ui.registerTouchZones = function(_, zones) ui.zones = zones end
+    ui._goto_calls = goto_calls
+    return setmetatable({ ui = ui }, ComicAssistant), ui, events, pans
+end
+
+-- 1) 竖屏双指：不缩放、不写横屏记忆（拼页开关关闭时回落原生）
+do
+    SAVED.comicassistant_spread_pages = false
+    local inst, ui = newInstance()
+    SCREEN_MODE = 0
+    assert(inst:onPinchZoom({ ges = "spread", start_span = 100, span = 150 }) == false, "portrait pinch must fall through when spread disabled")
+    assert(ui.zooming.kopt_zoom_factor == 1, "portrait must not zoom")
+    assert(SAVED.comicassistant_zoom_landscape == nil, "portrait must not save")
+    SAVED.comicassistant_spread_pages = nil
+end
+
+-- 2) 横屏双指扩大一次：+0.1 → 1.1，记到横屏键，切到 manual；位置保持
+do
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 1
+    assert(inst:onPinchZoom({ ges = "spread", start_span = 100, span = 900 }) == true)
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 1.1) < 1e-9, "one spread should be +0.1 => 1.1")
+    assert(SAVED.comicassistant_zoom_landscape == 1.1, "landscape zoom not saved")
+    local has_mode = false
+    for _, ev in ipairs(events) do
+        if ev.name == "SetZoomMode" and ev.arg == "manual" then has_mode = true end
+    end
+    assert(has_mode, "must switch to manual mode (not free)")
+    -- 缩放前中心 x=(0+400)/2000=0.2；缩放后 page_area.w=2200，期望中心 x=440
+    -- recalculate 把 visible_area 重置到页首(0)，插件应平移 +440-(0+400)=40
+    assert(#pans == 1, "must pan to restore position")
+    local va = ui.view.visible_area
+    local cx = (va.x + va.w / 2 - ui.view.page_area.x) / ui.view.page_area.w
+    assert(math.abs(cx - 0.2) < 0.01, "view center ratio must be preserved, got " .. cx)
+end
+
+-- 3) 每次固定步长：与手势幅度无关，第二次仍只 +0.1（1.1 → 1.2）
+do
+    local inst, ui = newInstance()
+    SCREEN_MODE = 1
+    inst:onPinchZoom({ ges = "spread", start_span = 100, span = 900 })
+    inst:onPinchZoom({ ges = "spread", start_span = 500, span = 510 })
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 1.2) < 1e-9, "each gesture is exactly +0.1")
+end
+
+-- 4) 横屏缩小一次：-0.1 → 1.1，浮点毛刺规范化
+do
+    local inst, ui = newInstance()
+    SCREEN_MODE = 1
+    inst:onPinchZoom({ ges = "spread", start_span = 100, span = 900 })  -- 1.1
+    inst:onPinchZoom({ ges = "spread", start_span = 100, span = 900 })  -- 1.2
+    inst:onPinchZoom({ ges = "pinch", start_span = 100, span = 90 })    -- 1.1
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 1.1) < 1e-9, "1.2-0.1 must be 1.1")
+end
+
+-- 5) 开关关闭 / 非分页文档：不拦截手势
+do
+    local inst = newInstance()
+    SCREEN_MODE = 1
+    SAVED.comicassistant_pinch_zoom = false
+    assert(inst:onPinchZoom({ ges = "spread", start_span = 100, span = 200 }) == false, "disabled pinch must fall through")
+    SAVED.comicassistant_pinch_zoom = nil
+
+    local inst2, ui2 = newInstance()
+    ui2.paging = false
+    assert(inst2:onPinchZoom({ ges = "spread", start_span = 100, span = 200 }) == false, "EPUB must fall through")
+end
+
+-- 6) 旋转恢复：横屏优先恢复记忆比例，竖屏恢复系统设置
+do
+    -- 明确设定系统快照（模拟插件接管前的系统设置：适应整页 page + 比例 1.5）
+    SAVED.comicassistant_system_zoom_mode = "page"
+    SAVED.comicassistant_system_zoom_factor = 1.5
+    SAVED.comicassistant_zoom_landscape = 2.5
+
+    local inst, ui, events = newInstance()
+    inst:onSetRotationMode(1)  -- 横屏
+    -- 有记忆值 2.5 → 必须恢复记忆，不能被一页两屏默认(2)覆盖
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 2.5) < 1e-9, "landscape must restore memorized factor 2.5")
+    assert(ui.zooming.zoom_mode == "manual")
+
+    -- 竖屏：恢复系统设置 page/1.5，且 SetZoomMode 带 orig="koptlistener" 不污染系统模式
+    local inst2, ui2, events2 = newInstance()
+    ui2.zooming.zoom_mode = "manual"  -- 模拟从横屏切过来
+    ui2.zooming.kopt_zoom_factor = 2.5
+    local dirty_before = #DIRTIES
+    inst2:onSetRotationMode(0)
+    assert(ui2.zooming.zoom_mode == "page", "portrait must restore system zoom mode (page)")
+    assert(math.abs(ui2.zooming.kopt_zoom_factor - 1.5) < 1e-9, "portrait must restore system zoom factor")
+    -- 关键修复：恢复后必须强制 setZoom + 重绘，否则首次旋转画面不撑满
+    assert(ui2.zooming.zoom_called, "restore must force setZoom() to recalc view")
+    assert(#DIRTIES > dirty_before, "restore must setDirty")
+    local last = DIRTIES[#DIRTIES]
+    assert(last[1] == "all" and last[2] == "partial", "restore must repaint window stack with mergeable partial refresh")
+    local mode_ev
+    for _, ev in ipairs(events2) do
+        if ev.name == "SetZoomMode" then mode_ev = ev end
+    end
+    assert(mode_ev and mode_ev.orig == "koptlistener", "restored mode must carry koptlistener orig")
+
+    SAVED.comicassistant_pinch_zoom = false
+    local inst3, ui3 = newInstance()
+    ui3.zooming.zoom_mode = "manual"
+    inst3:onSetRotationMode(1)
+    assert(ui3.zooming.kopt_zoom_factor == 1, "landscape restore must be gated by toggle")
+    SAVED.comicassistant_pinch_zoom = nil
+end
+
+-- 7) 右侧边缘手势：下拉=逆时针，上拉=顺时针，方向不符/关闭时回落
+do
+    local inst, ui, events = newInstance()
+    inst:registerComicTouchZones()
+    assert(#ui.zones == 8, "should register 8 touch zones")
+    local down, up = ui.zones[1], ui.zones[2]
+
+    SAVED.comicassistant_rotate_down = nil
+    assert(down.handler({ direction = "north" }) == false, "down zone ignores north")
+    assert(down.handler({ direction = "south" }) == true, "down zone should rotate")
+    assert(events[#events].name == "IterateRotation" and events[#events].arg == true, "down = CCW")
+
+    SAVED.comicassistant_rotate_up = nil
+    assert(up.handler({ direction = "south" }) == false, "up zone ignores south")
+    assert(up.handler({ direction = "north" }) == true, "up zone should rotate")
+    assert(events[#events].name == "IterateRotation" and events[#events].arg == false, "up = CW")
+
+    SAVED.comicassistant_rotate_down = false
+    assert(down.handler({ direction = "south" }) == false, "disabled rotate must fall through")
+    SAVED.comicassistant_rotate_down = nil
+end
+
+-- 8) 横屏单指拖动：拖动中不刷新（只记录），松手一次性 PanningUpdate
+do
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 1
+    SAVED.comicassistant_drag_pan = nil
+    -- 垂直 pan 才接管，只记录不刷新
+    assert(inst:onDragPan({ relative = { x = 20, y = 100 } }) == true)
+    assert(#pans == 0, "onPan must not refresh/move view")
+    assert(inst._drag_dy == 100, "onPan must record vertical displacement")
+    -- 水平 pan 放行翻页，不记录
+    assert(inst:onDragPan({ relative = { x = 100, y = 10 } }) == false, "horizontal pan must fall through")
+    assert(inst._drag_dy == nil, "horizontal pan must clear recorded displacement")
+    assert(inst:onDragPan({ relative = { x = 20, y = 120 } }) == true)
+    -- onPanRelease 一次性移动视图：手指向下拖 → visible_area 上移（取负），x 不动
+    assert(inst:onDragPanRelease({ pos = { x = 0, y = 0 } }) == true)
+    assert(#pans == 1, "onPanRelease must PanningUpdate once")
+    assert(pans[1][1] == 0 and pans[1][2] == -120, "view moves vertically, opposite to finger")
+    assert(inst._drag_dy == nil, "displacement cleared after release")
+end
+
+-- 9) 拖动回落：竖屏 / 连续滚动模式 / 开关关闭 → 不接管
+do
+    SAVED.comicassistant_drag_pan = nil
+    local inst, ui = newInstance()
+    SCREEN_MODE = 0  -- 竖屏
+    assert(inst:onDragPan({ relative = { x = 100, y = 50 } }) == false, "portrait falls through")
+    assert(inst:onDragPanRelease({}) == false)
+
+    SCREEN_MODE = 1
+    local inst2, ui2 = newInstance()
+    ui2.view.page_scroll = true  -- 连续模式
+    assert(inst2:onDragPan({ relative = { x = 100, y = 50 } }) == false, "scroll mode falls through")
+
+    local inst3, ui3 = newInstance()
+    SAVED.comicassistant_drag_pan = false
+    assert(inst3:onDragPan({ relative = { x = 100, y = 50 } }) == false, "disabled falls through")
+    SAVED.comicassistant_drag_pan = nil
+
+    local inst4, ui4 = newInstance()
+    ui4.paging = false  -- EPUB
+    assert(inst4:onDragPan({ relative = { x = 100, y = 50 } }) == false, "EPUB falls through")
+end
+
+-- 10) pan 阈值：横屏降到 30dp，竖屏恢复原生 35dp，开关关闭恢复
+do
+    local inst = newInstance()
+    SCREEN_MODE = 1  -- 横屏
+    SAVED.comicassistant_drag_pan = nil
+    GD.PAN_THRESHOLD = 35
+    inst:applyPanThreshold()
+    assert(GD.PAN_THRESHOLD == 30, "landscape must lower pan threshold to 30 (dpi=160)")
+
+    SCREEN_MODE = 0  -- 竖屏
+    inst:applyPanThreshold()
+    assert(GD.PAN_THRESHOLD == 35, "portrait must restore native pan threshold")
+
+    SCREEN_MODE = 1
+    SAVED.comicassistant_drag_pan = false
+    inst:applyPanThreshold()
+    assert(GD.PAN_THRESHOLD == 35, "disabled drag must restore native threshold")
+    SAVED.comicassistant_drag_pan = nil
+end
+
+-- 11) swipe 接管：pan 后松手通常发 swipe 而非 pan_release，swipe 必须能提交移动
+do
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 1
+    SAVED.comicassistant_drag_pan = nil
+    -- 模拟真实流程：pan 记录位移，然后松手发 swipe（无 pan_release）
+    inst:onDragPan({ relative = { x = 20, y = -300 } })
+    assert(#pans == 0, "still no move during pan")
+    assert(inst:onDragSwipe({ start_pos = { x = 100, y = 500 }, pos = { x = 120, y = 200 } }) == true)
+    assert(#pans == 1, "swipe must commit the move")
+    assert(pans[1][1] == 0 and pans[1][2] == 300, "only vertical displacement, x untouched")
+    assert(inst._drag_dy == nil, "displacement cleared")
+
+    -- 无 pan 记录时，用 swipe 起终点计算（垂直）
+    local inst2, ui2, events2, pans2 = newInstance()
+    SCREEN_MODE = 1
+    assert(inst2:onDragSwipe({ start_pos = { x = 100, y = 500 }, pos = { x = 150, y = 400 } }) == true)
+    assert(#pans2 == 1, "swipe must commit using start/end pos")
+    assert(pans2[1][1] == 0 and pans2[1][2] == 100, "fallback to vertical swipe delta")
+
+    -- 水平 swipe = 翻页，放行原生
+    local instH, uiH, eventsH, pansH = newInstance()
+    SCREEN_MODE = 1
+    assert(instH:onDragSwipe({ start_pos = { x = 100, y = 500 }, pos = { x = 600, y = 510 } }) == false, "horizontal swipe must fall through to page turn")
+    assert(#pansH == 0, "horizontal swipe must not move view")
+
+    -- 竖屏 swipe 不接管，回落原生（翻页）
+    local inst3 = newInstance()
+    SCREEN_MODE = 0
+    assert(inst3:onDragSwipe({ start_pos = { x = 100, y = 500 }, pos = { x = 150, y = 400 } }) == false, "portrait swipe falls through")
+end
+
+-- 12) 区域放行：右侧旋转区/顶底菜单角的 swipe 不能被拖动吞掉（回归修复）
+do
+    SAVED.comicassistant_drag_pan = nil
+    local function swipeAt(x, y)
+        local inst, ui, events, pans = newInstance()
+        SCREEN_MODE = 1
+        return inst, inst:onDragSwipe({ start_pos = { x = x, y = y }, pos = { x = x, y = y - 100 } }), pans
+    end
+    -- 右侧边缘 x>875 → 放行
+    local _, r = swipeAt(950, 1000)
+    assert(r == false, "right edge swipe must fall through to rotate")
+    -- 顶部菜单角 y<250 → 放行
+    local _, t = swipeAt(500, 100)
+    assert(t == false, "top menu corner swipe must fall through")
+    -- 底部配置角 y>1750 → 放行
+    local _, b = swipeAt(500, 1900)
+    assert(b == false, "bottom config corner swipe must fall through")
+    -- 中间区域 → 拖动接管
+    local inst2, ui2, e2, pans2 = newInstance()
+    SCREEN_MODE = 1
+    assert(inst2:onDragSwipe({ start_pos = { x = 400, y = 1000 }, pos = { x = 420, y = 900 } }) == true, "center swipe must be drag")
+    assert(#pans2 == 1, "center swipe must move view")
+end
+
+-- 13) ReaderReady：开书即为横屏时恢复记忆比例；无记忆值才用一页两屏默认
+do
+    SAVED.comicassistant_pinch_zoom = nil
+    -- 有记忆值 → 恢复记忆
+    SAVED.comicassistant_zoom_landscape = 2.5
+    local inst, ui = newInstance()
+    SCREEN_MODE = 1  -- 开书即横屏
+    inst:onReaderReady()
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 2.5) < 1e-9, "ReaderReady must restore memorized factor")
+    assert(ui.zooming.zoom_called, "ReaderReady must refresh zoom")
+
+    -- 无记忆值 → 一页两屏默认（桩 getZoom 返回 1,1 → factor=2）
+    SAVED.comicassistant_zoom_landscape = nil
+    local inst2, ui2 = newInstance()
+    SCREEN_MODE = 1
+    inst2:onReaderReady()
+    assert(math.abs(ui2.zooming.kopt_zoom_factor - 2) < 1e-9, "no memory → two-screen default")
+
+    local inst3, ui3 = newInstance()
+    SCREEN_MODE = 0  -- 开书竖屏不干预
+    inst3:onReaderReady()
+    assert(ui3.zooming.kopt_zoom_factor == 1, "ReaderReady portrait must not change zoom")
+end
+
+-- 14) 捏合：转横屏 + 左右拼页（当前页左半、下一页右半），张开恢复单页+转竖屏
+do
+    SAVED.comicassistant_spread_pages = nil
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 0  -- 竖屏
+    inst:installSpreadHook()
+
+    -- 初始关闭：drawSinglePage 走原函数
+    ui.view:drawSinglePage({}, 0, 0)
+    assert(#ui.view._draws == 1 and ui.view._draws[1].orig, "spread off → original single page")
+
+    -- 捏合：开启拼页 + 发旋转事件（竖→横）
+    local ev_before = #events
+    assert(inst:onSpreadGesture({ ges = "pinch" }) == true)
+    assert(inst._spread_on == true, "pinch must turn spread on")
+    assert(events[ev_before + 1].name == "IterateRotation" and events[ev_before + 1].arg == false, "pinch must rotate to landscape (CW)")
+    SCREEN_MODE = 1  -- 模拟旋转完成（桩不真的改屏）
+
+    local ffi = require("ffi")
+    local saved_render0 = ui.view.document.renderPage
+    local function stubRender15()
+        return function(_, p, rect, zoom)
+            local w, h = rect.w, rect.h
+            local buf = ffi.new("uint8_t[?]", w * h)
+            for i = 0, w * h - 1 do buf[i] = 255 end
+            local x0, x1 = math.floor(w * 0.15), math.ceil(w * 0.85)
+            local y0, y1 = math.floor(h * 0.12), math.ceil(h * 0.88)
+            for yy = y0, y1 do
+                for xx = x0, x1 do buf[yy * w + xx] = 0 end
+            end
+            return { bb = { data = buf, stride = w, getType = function() return 1 end,
+                            getWidth = function() return w end, getHeight = function() return h end,
+                            getRotation = function() return 0 end },
+                     excerpt = { x = rect.x or 0, y = rect.y or 0 } }
+        end
+    end
+    ui.view.document.renderPage = stubRender15()
+    local clears = {}
+    local fake_bb = { paintRect = function(_, px, py, pw, ph) clears[#clears + 1] = { px, py, pw, ph } end }
+    for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
+    ui.view:drawSinglePage(fake_bb, 0, 0)
+    assert(#clears >= 1 and clears[1][3] == ui.view.dimen.w and clears[1][4] == ui.view.dimen.h,
+           "spread draw must clear full canvas background before drawing")
+    assert(#ui.view._draws == 1, "page 1 drawn once (no prev page)")
+    assert(ui.view._draws[1].page == 1, "page 1 drawn once on right (no prev page)")
+    assert(ui.view._draws[1].px >= 400, "page 1 alone drawn in right half (rtl first-read side)")
+
+    -- 第 3 页：左=当前页(3)，右=前一页(2)；注入 15% 白边的伪渲染页，验证接缝白边被裁掉
+    local ffi = require("ffi")
+    local saved_render = ui.view.document.renderPage
+    ui.view.document.renderPage = function(_, p, rect, zoom)
+        local w, h = rect.w, rect.h
+        local buf = ffi.new("uint8_t[?]", w * h)
+        for i = 0, w * h - 1 do buf[i] = 255 end
+        local x0, x1 = math.floor(w * 0.15), math.ceil(w * 0.85)
+        local y0, y1 = math.floor(h * 0.12), math.ceil(h * 0.88)
+        for yy = y0, y1 do
+            for xx = x0, x1 do buf[yy * w + xx] = 0 end
+        end
+        return { bb = { data = buf, stride = w, getType = function() return 1 end,
+                        getWidth = function() return w end, getHeight = function() return h end,
+                        getRotation = function() return 0 end },
+                 excerpt = { x = rect.x or 0, y = rect.y or 0 } }
+    end
+    for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
+    ui.view.state.page = 3
+    clears = {}
+    ui.view:drawSinglePage(fake_bb, 0, 0)
+    assert(#clears >= 1, "two-page spread also clears canvas first")
+    ui.view.document.renderPage = saved_render
+    assert(#ui.view._draws == 2, "spread on → two drawPage calls")
+    assert(ui.view._draws[1].page == 3 and ui.view._draws[2].page == 2, "left = current page (cur), right = prev page (cur-1)")
+    local d1, d2 = ui.view._draws[1], ui.view._draws[2]
+    assert(d1.px < d2.px, "left page drawn before/left of right page")
+    local gap = d2.px - (d1.px + d1.w)
+    assert(gap <= 8, "seam gap must be tiny after margin crop, got gap=" .. gap .. " (px1=" .. d1.px .. " w1=" .. d1.w .. " px2=" .. d2.px .. ")")
+    -- 整页缩放后宽约 444px，15% 白边被裁后净宽约 320px（远小于 444），且两页之间几乎无缝
+    assert(d1.w < 380 and d1.w > 280 and d2.w < 380, "white margins must be cropped, got w1=" .. d1.w .. " w2=" .. d2.w)
+    assert(d1.px >= 0 and d2.px + d2.w <= 800, "cropped spread stays within screen width")
+
+    -- 阅读顺序切到从左往右 (ltr)：左=前一页(2)，右=当前页(3)
+    SAVED.comicassistant_spread_order = "ltr"
+    assert(inst:spreadOrder() == "ltr", "spreadOrder ltr")
+    local saved_r2 = ui.view.document.renderPage
+    ui.view.document.renderPage = function(_, p, rect, zoom)
+        local w, h = rect.w, rect.h
+        local buf = ffi.new("uint8_t[?]", w * h, 255)
+        return { bb = { data = buf, stride = w, getType = function() return 1 end,
+                        getWidth = function() return w end, getHeight = function() return h end,
+                        getRotation = function() return 0 end },
+                 excerpt = { x = 0, y = 0 } }
+    end
+    for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
+    ui.view:drawSinglePage(fake_bb, 0, 0)
+    ui.view.document.renderPage = saved_r2
+    assert(#ui.view._draws == 2 and ui.view._draws[1].page == 2 and ui.view._draws[2].page == 3,
+           "ltr order: left = prev (cur-1), right = current (cur)")
+    assert(ui.view._draws[1].px < ui.view._draws[2].px, "ltr prev page on left of current page")
+    SAVED.comicassistant_spread_order = nil
+
+    -- 拼页翻页一次一对：cur±2
+    inst:installPageTurnHook()
+    ui.paging.current_page = 3
+    ui.paging.onGotoViewRel(ui.paging, 1)
+    assert(ui._goto_calls[#ui._goto_calls].target == 5, "forward turn from 3 jumps to 5")
+    ui.paging.current_page = 5
+    ui.paging.onGotoViewRel(ui.paging, -1)
+    assert(ui._goto_calls[#ui._goto_calls].target == 3, "backward turn from 5 jumps to 3")
+    assert(inst:spreadTurnTarget(2, -1) == 1 and inst:spreadTurnTarget(1, 1) == 3, "spread turn bounds and page 1 step")
+
+    -- 原生宽跨页（宽高比 >= 1.4）整幅显示不再拼接
+    local doc_orig = ui.view.document.getPageDimensions
+    ui.view.document.getPageDimensions = function(_, p, z) return p == 3 and { w = 1800 * z, h = 1200 * z } or doc_orig(_, p, z) end
+    for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
+    ui.view.state.page = 3
+    ui.view:drawSinglePage({}, 0, 0)
+    assert(#ui.view._draws == 1 and ui.view._draws[1].w == 800, "wide native spread drawn full without pairing")
+    ui.view.document.getPageDimensions = doc_orig
+    ui.view.state.page = 1
+
+    -- 张开：关闭拼页 + 发旋转事件（横→竖）
+    ev_before = #events
+    assert(inst:onSpreadGesture({ ges = "spread" }) == true)
+    assert(inst._spread_on == false, "spread gesture must turn spread off")
+    assert(events[ev_before + 1].name == "IterateRotation" and events[ev_before + 1].arg == true, "spread must rotate to portrait (CCW)")
+    SCREEN_MODE = 0  -- 模拟旋转完成
+    for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
+    ui.view:drawSinglePage({}, 0, 0)
+    assert(#ui.view._draws == 1 and ui.view._draws[1].orig, "spread off → original single page")
+end
+
+-- 15) 普通横屏翻页：临时清零 zoom_overlap 让每次平移整屏，调用后恢复
+do
+    SAVED.comicassistant_spread_pages = nil  -- 拼页关闭
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 1  -- 普通横屏
+    inst:installPageTurnHook()
+    assert(ui.zooming.zoom_overlap_h == 40, "initial overlap 40")
+    ui.paging.onGotoViewRel(ui.paging, 1)
+    assert(#ui._goto_calls == 1, "native turn called")
+    assert(ui._goto_calls[1].overlap_h == 0, "overlap must be zero during turn (full-screen pan)")
+    assert(ui.zooming.zoom_overlap_h == 40, "overlap restored after turn")
+    assert(ui.zooming.zoom_overlap_v == 40, "vertical overlap restored after turn")
+end
+
+-- 16) 实时自动灰度：黑点拉伸、强度插值、低对比跳过、夜间反色、绘制钩子接入
+do
+    local ffi = require("ffi")
+    pcall(ffi.cdef, "typedef unsigned char uint8_t;")
+    local function makeBB(w, h, fill)
+        local buf = ffi.new("uint8_t[?]", w * h)
+        for i = 0, w * h - 1 do buf[i] = fill end
+        local bb = {
+            data = ffi.cast("void*", buf),
+            w = w, h = h, stride = w,
+            getType = function() return 1 end,
+            getInverse = function() return 0 end,
+            getWidth = function() return w end,
+            getHeight = function() return h end,
+        }
+        bb._buf = buf
+        return bb
+    end
+
+    -- 墨色 45 占多数、白底 255：黑点 bp=45 → 墨色压成 0，白底保持 255
+    SAVED.comicassistant_auto_gray = true
+    SAVED.comicassistant_auto_gray_strength = 100
+    local inst = newInstance()
+    local bb = makeBB(64, 64, 45)
+    for i = 0, 63 do bb._buf[i] = 255 end -- 顶行白底
+    assert(inst:applyAutoGrayRect(bb, 0, 0, 64, 64) == true, "auto gray should process")
+    assert(bb._buf[64] == 0, "ink 45 must become pure black 0, got " .. bb._buf[64])
+    assert(bb._buf[0] == 255, "white must stay 255, got " .. bb._buf[0])
+
+    -- 强度 50%：45 与 0 之间插值（约 23）
+    SAVED.comicassistant_auto_gray_strength = 50
+    local bb2 = makeBB(64, 64, 45)
+    for i = 0, 63 do bb2._buf[i] = 255 end
+    assert(inst:applyAutoGrayRect(bb2, 0, 0, 64, 64) == true)
+    local v50 = bb2._buf[64]
+    assert(v50 > 15 and v50 < 30, "strength 50 must interpolate (expected ~23), got " .. v50)
+    assert(bb2._buf[0] == 255, "white must stay 255 at 50%")
+
+    -- 关闭时不动像素
+    SAVED.comicassistant_auto_gray = false
+    local bb3 = makeBB(64, 64, 45)
+    assert(inst:applyAutoGrayRect(bb3, 0, 0, 64, 64) == false, "disabled must skip")
+    assert(bb3._buf[64] == 45, "disabled must not modify pixels")
+
+    -- 低对比度页（100/200，差值 100 < 159）跳过
+    SAVED.comicassistant_auto_gray = true
+    SAVED.comicassistant_auto_gray_strength = 100
+    local bb4 = makeBB(64, 64, 100)
+    for i = 0, 63 do bb4._buf[i] = 200 end
+    assert(inst:applyAutoGrayRect(bb4, 0, 0, 64, 64) == false, "low contrast must skip")
+    assert(bb4._buf[64] == 100, "low contrast pixels untouched")
+
+    -- 夜间模式反色：raw 210 = 显示 45 → 处理后 raw 255 = 显示 0；raw 0 = 显示 255 保持
+    local bb5 = makeBB(64, 64, 210)
+    for i = 0, 63 do bb5._buf[i] = 0 end
+    bb5.getInverse = function() return 1 end
+    assert(inst:applyAutoGrayRect(bb5, 0, 0, 64, 64) == true)
+    assert(bb5._buf[64] == 255, "inverse ink must become raw 255 (displayed 0), got " .. bb5._buf[64])
+    assert(bb5._buf[0] == 0, "inverse white must stay raw 0, got " .. bb5._buf[0])
+
+    -- 绘制钩子：drawSinglePage 后自动处理可见区域（缓存强制启用时走 renderPage 路径，
+    -- 这里临时关闭缓存以覆盖 Screen.bb 的 Lua 兜底路径）
+    SAVED.comicassistant_spread_pages = false
+    local inst2, ui2 = newInstance()
+    inst2.cacheEnhanceEnabled = function() return false end
+    inst2:installSpreadHook()
+    local bb6 = makeBB(800, 600, 45)
+    for i = 0, 799 do bb6._buf[i] = 255 end
+    ui2.view:drawSinglePage(bb6, 0, 0)
+    assert(bb6._buf[800] == 0, "drawSinglePage hook must apply auto gray")
+
+    -- 源图已有纯黑（暗部众数=0）时用暗部 8% 分位兜底：70 应被压成纯黑
+    local bb7 = makeBB(100, 100, 255)
+    for i = 0, 49 do bb7._buf[i] = 0 end
+    for i = 50, 99 do bb7._buf[i] = 30 end
+    for j = 1, 9 do
+        for i = 0, 99 do bb7._buf[j * 100 + i] = 70 end
+    end
+    SAVED.comicassistant_auto_gray = true
+    SAVED.comicassistant_auto_gray_strength = 100
+    assert(inst:applyAutoGrayRect(bb7, 0, 0, 100, 100) == true)
+    assert(bb7._buf[100] == 0, "fallback dark-percentile must crush 70 to 0, got " .. bb7._buf[100])
+    assert(bb7._buf[9500] == 255, "white stays 255")
+
+    -- 默认关闭；菜单开关切换
+    SAVED.comicassistant_auto_gray = nil
+    local inst3 = newInstance()
+    assert(inst3:autoGrayEnabled() == false, "auto gray default off")
+    inst3:toggleSetting("comicassistant_auto_gray")
+    assert(inst3:autoGrayEnabled() == true, "toggle must turn on")
+    inst3:toggleSetting("comicassistant_auto_gray")
+    assert(inst3:autoGrayEnabled() == false, "toggle must turn off")
+end
+
+-- 17) 实时锐化：十字 unsharp、边界不动、强度与开关、绘制钩子接入
+do
+    local ffi = require("ffi")
+    pcall(ffi.cdef, "typedef unsigned char uint8_t;")
+    local function makeBB(w, h, fill)
+        local buf = ffi.new("uint8_t[?]", w * h)
+        for i = 0, w * h - 1 do buf[i] = fill end
+        local bb = {
+            data = ffi.cast("void*", buf),
+            w = w, h = h, stride = w,
+            getType = function() return 1 end,
+            getInverse = function() return 0 end,
+            getWidth = function() return w end,
+            getHeight = function() return h end,
+        }
+        bb._buf = buf
+        return bb
+    end
+    local function edgeBB(w, h)
+        local bb = makeBB(w, h, 50)
+        for r = 0, h - 1 do
+            for c = math.floor(w / 2), w - 1 do
+                bb._buf[r * w + c] = 200
+            end
+        end
+        return bb
+    end
+
+    SAVED.comicassistant_auto_gray = false
+    SAVED.comicassistant_sharpen = true
+    SAVED.comicassistant_sharpen_strength = 100
+    local inst = newInstance()
+    local bb = edgeBB(64, 64)
+    assert(inst:applySharpenRect(bb, 0, 0, 64, 64) == true, "sharpen should process")
+    -- 边缘两侧：暗侧 50 → 0，亮侧 200 → 255
+    assert(bb._buf[10 * 64 + 31] == 0, "dark side of edge must clamp to 0, got " .. bb._buf[10 * 64 + 31])
+    assert(bb._buf[10 * 64 + 32] == 255, "bright side of edge must clamp to 255, got " .. bb._buf[10 * 64 + 32])
+    -- 平坦区与边界行列不变
+    assert(bb._buf[10 * 64 + 10] == 50, "flat area untouched")
+    assert(bb._buf[10 * 64 + 0] == 50, "left border untouched")
+    assert(bb._buf[0 * 64 + 31] == 50, "top border untouched")
+
+    -- 强度可超过 100%（上限 500%）：300% 正常工作且数值合法
+    SAVED.comicassistant_sharpen_strength = 300
+    local bb2b = edgeBB(64, 64)
+    assert(inst:applySharpenRect(bb2b, 0, 0, 64, 64) == true)
+    assert(bb2b._buf[10 * 64 + 31] == 0 and bb2b._buf[10 * 64 + 32] == 255, "300% sharpen clamps edges")
+    assert(bb2b._buf[10 * 64 + 10] == 50, "300% flat area untouched")
+    SAVED.comicassistant_sharpen_strength = 600
+    assert(inst:sharpenStrength() == 500, "strength clamps to 500")
+    SAVED.comicassistant_sharpen_strength = 100
+
+    -- 关闭：不动像素
+    SAVED.comicassistant_sharpen = false
+    local bb3 = edgeBB(64, 64)
+    assert(inst:applySharpenRect(bb3, 0, 0, 64, 64) == false, "disabled must skip")
+    assert(bb3._buf[10 * 64 + 31] == 50, "disabled untouched")
+    SAVED.comicassistant_sharpen = true
+
+    -- 绘制钩子：drawSinglePage 后自动锐化
+    SAVED.comicassistant_sharpen = true
+    SAVED.comicassistant_spread_pages = false
+    local inst2, ui2 = newInstance()
+    inst2.cacheEnhanceEnabled = function() return false end
+    inst2:installSpreadHook()
+    local bb4 = edgeBB(800, 600)
+    ui2.view:drawSinglePage(bb4, 0, 0)
+    assert(bb4._buf[10 * 800 + 399] == 0, "drawSinglePage hook must apply sharpen")
+
+    -- 默认关闭；开关切换
+    SAVED.comicassistant_sharpen = nil
+    local inst3 = newInstance()
+    inst3:installMenuCloseHook()
+    assert(inst3:sharpenEnabled() == false, "sharpen default off")
+    inst3:toggleSetting("comicassistant_sharpen")
+    assert(inst3:sharpenEnabled() == true, "toggle must turn sharpen on")
+    inst3:toggleSetting("comicassistant_sharpen")
+    assert(inst3:sharpenEnabled() == false, "toggle must turn sharpen off")
+
+    -- 模拟菜单打开状态：强度改变先挂起刷新，菜单关闭后才真正 setDirty
+    inst3.ui.menu.menu_container = { { updateItems = function() end } }
+    inst3:toggleSetting("comicassistant_sharpen")
+    assert(inst3._pending_enhance_refresh == true, "menu open: defer refresh until close")
+    local before = #DIRTIES
+    inst3.ui.menu.onCloseReaderMenu(inst3.ui.menu)
+    assert(inst3._pending_enhance_refresh == false, "menu close: clear pending")
+    assert(#DIRTIES > before and DIRTIES[#DIRTIES][1] == "all" and DIRTIES[#DIRTIES][2] == "full",
+        "menu close must trigger full screen refresh")
+    inst3.ui.menu.menu_container = nil
+    inst3:toggleSetting("comicassistant_sharpen")
+end
+
+-- 17b) 锐化 10 挡：50..500% 步长 50，旧百分比设置迁移到最近挡
+do
+    local inst = newInstance()
+    SAVED.comicassistant_sharpen_level = nil
+    SAVED.comicassistant_sharpen_strength = nil
+    assert(inst:sharpenLevel() == 4 and inst:sharpenStrength() == 200, "default level 4 = 200%")
+    SAVED.comicassistant_sharpen_strength = 350
+    assert(inst:sharpenLevel() == 7 and inst:sharpenStrength() == 350, "legacy 350%% → level 7")
+    SAVED.comicassistant_sharpen_strength = 330
+    assert(inst:sharpenLevel() == 7, "legacy 330%% → nearest level 7 (350%%)")
+    SAVED.comicassistant_sharpen_level = 10
+    SAVED.comicassistant_sharpen_strength = 500
+    assert(inst:sharpenStrength() == 500, "level 10 = 500%")
+    SAVED.comicassistant_sharpen_level = 1
+    SAVED.comicassistant_sharpen_strength = 50
+    assert(inst:sharpenStrength() == 50, "level 1 = 50%")
+end
+
+-- 18) 原生加速库：存在则验证与 Lua 路径结果一致（cwd 应为插件目录）
+do
+    local ffi = require("ffi")
+    pcall(ffi.cdef, "typedef unsigned char uint8_t;")
+    local function makeBB(w, h, fill)
+        local buf = ffi.new("uint8_t[?]", w * h)
+        for i = 0, w * h - 1 do buf[i] = fill end
+        local bb = {
+            data = ffi.cast("void*", buf),
+            w = w, h = h, stride = w,
+            getType = function() return 1 end,
+            getInverse = function() return 0 end,
+            getWidth = function() return w end,
+            getHeight = function() return h end,
+        }
+        bb._buf = buf
+        return bb
+    end
+    SAVED.comicassistant_auto_gray = false
+    SAVED.comicassistant_sharpen = true
+    SAVED.comicassistant_sharpen_level = 7  -- 350%
+    SAVED.comicassistant_sharpen_strength = 350
+    local inst = newInstance()
+    inst.path = "."
+    if inst:initNative() then
+        -- 锐化：与 Lua 路径同样的边缘结果
+        local bb = makeBB(64, 64, 50)
+        for r = 0, 63 do
+            for c = 32, 63 do bb._buf[r * 64 + c] = 200 end
+        end
+        assert(inst:applySharpenRect(bb, 0, 0, 64, 64) == true)
+        assert(bb._buf[10 * 64 + 31] == 0, "native sharpen dark side → 0, got " .. bb._buf[10 * 64 + 31])
+        assert(bb._buf[10 * 64 + 32] == 255, "native sharpen bright side → 255, got " .. bb._buf[10 * 64 + 32])
+        assert(bb._buf[0 * 64 + 31] == 50, "native sharpen top border untouched")
+
+        -- 自动灰度：墨色 45 → 0，白底保持 255
+        SAVED.comicassistant_auto_gray = true
+        SAVED.comicassistant_auto_gray_strength = 100
+        local bb2 = makeBB(64, 64, 45)
+        for i = 0, 63 do bb2._buf[i] = 255 end
+        assert(inst:applyAutoGrayRect(bb2, 0, 0, 64, 64) == true)
+        assert(bb2._buf[64] == 0, "native auto gray ink → 0, got " .. bb2._buf[64])
+        assert(bb2._buf[0] == 255, "native auto gray white stays 255")
+    end
+end
+
+-- 19) 增强页缓存：DocCache 命中直接返回已增强 tile，强度变化时签名失效
+do
+    local cache = {}
+    local deletes = {}
+    package.preload["document/doccache"] = function()
+        return {
+            check = function(_, key) return cache[key] end,
+            insert = function(_, key, item) cache[key] = item end,
+            cache = { delete = function(_, key) deletes[#deletes + 1] = key; cache[key] = nil end },
+        }
+    end
+    package.preload["cacheitem"] = function()
+        return {
+            extend = function(self, o)
+                o = o or {}
+                o.__index = self
+                return setmetatable(o, { __index = self })
+            end,
+            new = function(self, o)
+                o = o or {}
+                return setmetatable(o, { __index = self })
+            end,
+        }
+    end
+    package.preload["ffi/blitbuffer"] = function()
+        return { new = function() return nil end }
+    end
+    -- 重新 dofile 使 require 生效
+    local CI = dofile("main.lua")
+    -- 桩 Screen（dofile 重置了 package.preload["device"]，需补一个屏幕表）
+    _G.Screen = { night_mode = false }
+    local inst = setmetatable({ ui = {}, path = "." }, CI)
+    inst.native = { ca_enhance = function() end }
+    -- 默认强制启用增强页缓存，且菜单入口挂在 tools 根目录
+    SAVED.comicassistant_cache_enhance = false
+    assert(inst:cacheEnhanceEnabled() == true, "enhance cache must be always enabled")
+    local menu_items = {}
+    inst:addToMainMenu(menu_items)
+    assert(menu_items.comicassistant.sorting_hint == "tools", "menu must be in tools root")
+    for _, item in ipairs(menu_items.comicassistant.sub_item_table) do
+        assert(not item.text or not item.text:find("缓存增强页面"), "cache toggle must be removed")
+    end
+    SAVED.comicassistant_auto_gray = false
+    SAVED.comicassistant_sharpen = true
+    SAVED.comicassistant_sharpen_level = 4  -- 200%
+    local render_calls = 0
+    local bb_stub = { getType = function() return 1 end, getWidth = function() return 64 end,
+                      getHeight = function() return 64 end, getInverse = function() return 0 end,
+                      copy = function() return { data = nil, stride = 64 } end }
+    local doc = {
+        getFullPageHash = function() return "basehash|1" end,
+        renderPage = function(_, p, rect, zoom, rotation, gamma, saturation)
+            render_calls = render_calls + 1
+            return { bb = bb_stub, excerpt = { w = 64, h = 64 }, size = 64 }
+        end,
+    }
+    inst.ui.view = { document = doc }
+    inst:installRenderPageHook()
+    assert(inst:cacheEnhanceEnabled() == true, "cache enhance default on when explicitly enabled")
+    local sig = inst:enhanceSig(0)
+    assert(sig == "ca|0|200|0", "signature must encode ag/sh/inverse, got " .. sig)
+
+    -- 第一次：渲染 + 增强 + 缓存；第二次：命中缓存不再渲染
+    local t1 = doc:renderPage(1, nil, 1, 0, 1, 1)
+    assert(render_calls == 1 and t1._comicassistant_enhanced, "first call must render & cache enhanced tile")
+    assert(cache["basehash|1|" .. sig] == t1, "enhanced tile stored under enhanced key")
+    assert(deletes[1] == "basehash|1", "original base tile deleted")
+    local t2 = doc:renderPage(1, nil, 1, 0, 1, 1)
+    assert(render_calls == 1 and t2 == t1, "second call must hit cache without re-rendering")
+
+    -- 强度变化后签名变化 → 缓存失效重建
+    SAVED.comicassistant_sharpen_level = 5  -- 250%
+    local t3 = doc:renderPage(1, nil, 1, 0, 1, 1)
+    assert(render_calls == 2, "strength change must invalidate cache")
+    assert(t3._comicassistant_enhanced, "rebuilt tile must be enhanced")
+end
+
+-- 20) 总开关、屏幕下方 1/5 下拉全刷、关于菜单
+do
+    SAVED.comicassistant_master = nil
+    SAVED.comicassistant_swipe_full_refresh = nil
+    local inst, ui = newInstance()
+    inst:registerComicTouchZones()
+    local sw = ui.zones[#ui.zones]
+    assert(sw.id == "comicassistant_swipe_full_refresh" and sw.ges == "swipe", "bottom 1/5 swipe zone registered")
+    assert(sw.screen_zone.ratio_x == 0 and sw.screen_zone.ratio_y == 4/5
+           and sw.screen_zone.ratio_w == 1 and sw.screen_zone.ratio_h == 1/5,
+           "swipe zone is bottom 1/5 full width")
+
+    -- 默认开启全刷选项；下拉触发 full 刷新
+    local ev = { direction = "south", start_pos = { x = 300, y = 1600 }, pos = { x = 300, y = 1850 } }
+    assert(sw.handler(ev) == true, "swipe full refresh default on")
+    local before = #DIRTIES
+    assert(sw.handler(ev) == true, "swipe full refresh active")
+    assert(DIRTIES[#DIRTIES][1] == "all" and DIRTIES[#DIRTIES][2] == "full", "swipe triggers full refresh")
+    assert(#DIRTIES == before + 1, "swipe triggers exactly one refresh")
+    -- 上滑 / 右侧旋转区不抢
+    assert(sw.handler({ direction = "north", start_pos = { x = 300, y = 1850 }, pos = { x = 300, y = 1600 } }) == false, "up swipe falls through")
+    assert(sw.handler({ direction = "south", start_pos = { x = 950, y = 1600 }, pos = { x = 950, y = 1850 } }) == false, "right edge rotate takes priority")
+    assert(sw.handler({ direction = "south", start_pos = { x = 300, y = 800 }, pos = { x = 300, y = 1100 } }) == false, "non-bottom-1/5 start falls through")
+
+    -- 慢下拉被判成 pan：底部 1/5 起点的向下 pan 也要触发全刷，且只刷一次
+    SCREEN_MODE = 1
+    local dbefore = #DIRTIES
+    local pan_start = { start_pos = { x = 300, y = 1700 } }
+    inst:onDragPan({ start_pos = { x = 300, y = 1700 }, pos = { x = 300, y = 1730 }, relative = { x = 0, y = 30 } })
+    assert(#DIRTIES == dbefore, "below threshold must not trigger full refresh")
+    assert(inst:onDragPan({ start_pos = { x = 300, y = 1700 }, pos = { x = 300, y = 1800 }, relative = { x = 0, y = 100 } }) == true, "bottom pull pan triggers full refresh")
+    assert(#DIRTIES == dbefore + 1, "bottom pull pan triggers one full refresh")
+    assert(inst:onDragPan({ start_pos = { x = 300, y = 1700 }, pos = { x = 300, y = 1850 }, relative = { x = 0, y = 150 } }) == true, "further pan consumed without double refresh")
+    assert(#DIRTIES == dbefore + 1, "no duplicate refresh in same pull")
+    inst:onDragPanRelease(pan_start)
+    -- 非底部起点 pan 不受影响（横屏正常拖视图）
+    assert(inst:onDragPan({ start_pos = { x = 300, y = 800 }, pos = { x = 300, y = 950 }, relative = { x = 0, y = 150 } }) == true)
+    assert(#DIRTIES == dbefore + 1, "non-bottom pan moves view without full refresh")
+    SAVED.comicassistant_swipe_full_refresh = false
+    assert(sw.handler(ev) == false, "swipe full refresh can be disabled")
+    SAVED.comicassistant_swipe_full_refresh = nil
+
+    -- 总开关关闭：所有功能回落原生
+    SAVED.comicassistant_master = false
+    assert(sw.handler(ev) == false, "master off disables swipe full refresh")
+    assert(inst:dragPanActive() == false, "master off disables drag pan")
+    assert(inst:spreadActive() == false, "master off disables spread")
+    assert(inst:onPinchZoom({ ges = "spread" }) == false, "master off disables pinch")
+    assert(inst:onSetRotationMode(1) == nil, "master off skips rotation zoom")
+    SAVED.comicassistant_master = true
+    assert(sw.handler(ev) == true, "master on restores swipe full refresh")
+
+    -- 主菜单项自带复选框（总开关），子菜单第一项不再是「启用漫画助手」，末项「关于」
+    local menu_items = {}
+    inst:addToMainMenu(menu_items)
+    local root = menu_items.comicassistant
+    assert(root.checked_func() == true and type(root.checkmark_callback) == "function",
+        "master toggle on root menu checkbox")
+    assert(root.sub_item_table[1].text ~= "启用漫画助手", "no duplicate master toggle in submenu")
+    local last = root.sub_item_table[#root.sub_item_table]
+    assert(last.text == "关于" and type(last.callback) == "function", "about item last")
+    root.checkmark_callback()
+    SAVED.comicassistant_master = true
+    assert(root.checked_func() == true, "checkmark_callback toggles master")
+    local has_swipe_item = false
+    for _, item in ipairs(root.sub_item_table) do
+        if item.text == "屏幕下方 1/5 下拉全屏刷新" then has_swipe_item = true end
+    end
+    assert(has_swipe_item, "swipe full refresh menu item present")
+    local st = root.sub_item_table
+    assert(#st == 11 and st.max_per_page >= #st, "submenu items must fit on one page (max_per_page >= #items), got " .. #st)
+    SAVED.comicassistant_auto_gray = true
+    SAVED.comicassistant_sharpen = true
+    assert(st[1].checked_func() == true and type(st[2].text_func) == "function" and st[2].text_func():find("强度"),
+           "auto gray strength right after auto gray")
+    assert(st[3].checked_func() == true and type(st[4].text_func) == "function" and st[4].text_func():find("强度"),
+           "sharpen strength right after sharpen")
+    SAVED.comicassistant_auto_gray = false
+    assert(st[5].text == "右侧上/下拉：旋转屏幕" and st[5].checked_func, "merged rotate menu item at index 5")
+    SAVED.comicassistant_rotate_edge = nil
+    assert(inst:rotateEdgeEnabled() == true, "rotate edge default on")
+    assert(st[5].checked_func() == true, "merged rotate checked_func on")
+    st[5].callback()
+    assert(inst:rotateEdgeEnabled() == false and SAVED.comicassistant_rotate_edge == false, "merged rotate toggle off")
+    SAVED.comicassistant_rotate_edge = nil
+end
+
+print("comicassistant self-check: all assertions passed")
