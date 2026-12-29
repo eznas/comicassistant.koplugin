@@ -7,6 +7,7 @@ local SCREEN_MODE = 0
 G_reader_settings = {
     readSetting = function(_, k) return SAVED[k] end,
     saveSetting = function(_, k, v) SAVED[k] = v end,
+    delSetting = function(_, k) SAVED[k] = nil end,
 }
 local DEFAULT_ZONES = {
     DSWIPE_ZONE_RIGHT_EDGE = { x = 7 / 8, y = 0, w = 1 / 8, h = 1 },
@@ -581,6 +582,63 @@ do
     assert(ui._goto_calls[1].overlap_h == 0, "overlap must be zero during turn (full-screen pan)")
     assert(ui.zooming.zoom_overlap_h == 40, "overlap restored after turn")
     assert(ui.zooming.zoom_overlap_v == 40, "vertical overlap restored after turn")
+end
+
+-- 15b) 横屏拖动：relative 未旋转时仍按起终点位移判方向与移动（219 实测坑）
+do
+    local inst, ui, events, pans = newInstance()
+    SCREEN_MODE = 1
+    SAVED.comicassistant_drag_pan = nil
+    -- 横屏手指上下拖，KOReader 旋转后 relative 仍为 x 轴，但 start_pos/pos 已旋转
+    assert(inst:onDragPan({ start_pos = { x = 400, y = 1000 }, pos = { x = 400, y = 800 },
+                            relative = { x = 200, y = 0 } }) == true,
+           "landscape pan must use start/end delta even when relative is rotated")
+    assert(inst._drag_dy == -200, "drag dy must come from start/end delta")
+    assert(inst:onDragPanRelease({ pos = { x = 400, y = 800 } }) == true)
+    assert(#pans == 1 and pans[1][1] == 0 and pans[1][2] == 200, "drag must move view vertically")
+    -- 横屏手指左右滑，relative 显示 y 轴但 start/end 显示 x 轴 → 应放行翻页
+    local inst2 = newInstance()
+    SCREEN_MODE = 1
+    assert(inst2:onDragPan({ start_pos = { x = 400, y = 1000 }, pos = { x = 700, y = 1000 },
+                             relative = { x = 0, y = 300 } }) == false,
+           "horizontal pan must fall through to page turn")
+    -- pan overrides 必须压过系统菜单角区 pan zone
+    inst:registerComicTouchZones()
+    local pan_zones = {}
+    for _, z in ipairs(ui.zones) do
+        if z.ges == "pan" then pan_zones[z.id] = z.overrides end
+    end
+    for _, id in ipairs({ "readermenu_pan", "readermenu_ext_pan" }) do
+        local found = false
+        for _, ov in ipairs(pan_zones.comicassistant_drag_pan or {}) do
+            if ov == id then found = true end
+        end
+        assert(found, "pan zone must override " .. id)
+    end
+end
+
+-- 15c) 拼页恢复竖屏：进入拼页时按竖屏当前设置重抓系统缩放，恢复后 visible_area 按新 dimen 复位
+do
+    SAVED.comicassistant_spread_pages = true
+    SAVED.comicassistant_system_zoom_mode = "manual"
+    SAVED.comicassistant_system_zoom_factor = 2.5
+    SAVED.comicassistant_zoom_landscape = nil
+    local inst, ui, events = newInstance()
+    SCREEN_MODE = 0  -- 竖屏进入拼页
+    ui.zooming.zoom_mode = "page"
+    ui.zooming.kopt_zoom_factor = 1.5
+    assert(inst:onSpreadGesture({ ges = "pinch" }) == true, "pinch enters spread")
+    assert(SAVED.comicassistant_system_zoom_mode == "page", "must capture portrait system zoom mode on spread enter")
+    assert(math.abs(SAVED.comicassistant_system_zoom_factor - 1.5) < 1e-9, "must capture portrait system zoom factor")
+    -- 退出拼页回竖屏
+    SCREEN_MODE = 1
+    assert(inst:onSpreadGesture({ ges = "spread" }) == true, "spread exits spread")
+    assert(ui.zooming.zoom_mode == "page", "portrait must restore captured mode")
+    assert(math.abs(ui.zooming.kopt_zoom_factor - 1.5) < 1e-9, "portrait must restore captured factor")
+    assert(ui.zooming.zoom_called, "portrait restore must force setZoom")
+    SAVED.comicassistant_spread_pages = nil
+    SAVED.comicassistant_system_zoom_mode = nil
+    SAVED.comicassistant_system_zoom_factor = nil
 end
 
 -- 16) 实时自动灰度：黑点拉伸、强度插值、低对比跳过、夜间反色、绘制钩子接入

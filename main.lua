@@ -184,6 +184,11 @@ do
     table.insert(GESTURE_PAN_ZONES, "rolling_pan")
     table.insert(GESTURE_PAN_ZONES, "paging_pan_release")
     table.insert(GESTURE_PAN_ZONES, "rolling_pan_release")
+    -- 系统菜单角区的 pan zone 也要压过，否则横屏拖动在上下角区被它们先消费
+    for _, id in ipairs({ "readermenu_pan", "readermenu_ext_pan",
+                          "readerconfigmenu_pan", "readerconfigmenu_ext_pan" }) do
+        table.insert(GESTURE_PAN_ZONES, id)
+    end
 end
 
 local function settingEnabled(key)
@@ -368,9 +373,10 @@ function ComicAssistant:installPageTurnHook()
             UIManager:setDirty(nil, "full")
             return true
         end
-        -- 普通横屏单页放大：原生 zoom_overlap_h/v 默认 40% 使每次翻页只平移
-        -- 60% 屏宽，一页占多屏时要点三次。临时清零让每次平移整屏。
-        if isLandscape() and type(diff) == "number" and diff ~= 0
+        -- 横屏单页放大或竖屏 manual 放大：原生 zoom_overlap_h/v 默认 40% 使每次翻页只平移
+        -- 60% 屏宽，一页占多屏时要翻两三次。临时清零让每次平移整屏。
+        if (isLandscape() or (plugin.ui.zooming and plugin.ui.zooming.zoom_mode == "manual"))
+           and type(diff) == "number" and diff ~= 0
            and plugin.ui.zooming then
             local z = plugin.ui.zooming
             local oh, ov = z.zoom_overlap_h, z.zoom_overlap_v
@@ -897,16 +903,17 @@ function ComicAssistant:onDragPan(ges)
         self._drag_dx, self._drag_dy = nil, nil
         return false
     end
-    local dx = ges.relative and ges.relative.x or 0
-    local dy = ges.relative and ges.relative.y or 0
-    self:_diag("onDragPan called, rel=" .. dx .. "," .. dy)
+    -- 统一用起终点位移：KOReader 横屏已把 start_pos/pos/relative 旋转到屏幕坐标，
+    -- 但部分设备上 relative 未同步旋转（或旋转方向不同），起终点最可靠。
+    local dx, dy = gesDelta(ges)
+    self:_diag("onDragPan called, delta=" .. dx .. "," .. dy)
     if not self:dragPanActive() then return false end
     -- 水平移动是翻页手势，不记录、不接管
     if not isVerticalSwipe(dx, dy) then
         self._drag_dx, self._drag_dy = nil, nil
         return false
     end
-    -- relative 是相对起点的累计位移；只记下，不 PanningUpdate、不 setDirty
+    -- 只记下累计位移；拖动中不 PanningUpdate、不 setDirty
     self._drag_dx, self._drag_dy = dx, dy
     return true
 end
@@ -966,13 +973,7 @@ function ComicAssistant:onDragSwipe(ges)
     if not self:dragPanActive() then return false end
     if self:skipSystemGestureZone(ges, "onDragSwipe") then return false end
     -- 方向分流：左右滑=翻页，放行原生；上下滑=拖动视图
-    local sdx, sdy = 0, 0
-    if ges.start_pos and ges.pos then
-        sdx = ges.pos.x - ges.start_pos.x
-        sdy = ges.pos.y - ges.start_pos.y
-    elseif ges.relative then
-        sdx, sdy = ges.relative.x or 0, ges.relative.y or 0
-    end
+    local sdx, sdy = gesDelta(ges)
     self._drag_dx, self._drag_dy = nil, nil
     if not isVerticalSwipe(sdx, sdy) then
         self:_diag("onDragSwipe: horizontal → page turn")
@@ -1037,12 +1038,23 @@ function ComicAssistant:restoreSystemZoom()
     local mode = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_MODE)
     if not mode then return end
     local factor = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_FACTOR)
+    -- 旋转后 ReaderZooming.rotation / dimen 可能尚未同步，setZoom() 会按旧方向算缩放；
+    -- 先同步这两个值，避免竖屏恢复出横屏的 zoom，造成页宽误差、一页翻两次。
+    if zooming.rotation ~= Screen:getRotationMode() then
+        zooming.rotation = Screen:getRotationMode()
+    end
+    if zooming.dimen and self.ui.dimen then
+        zooming.dimen = self.ui.dimen
+    end
     self.ui:handleEvent(Event:new("SetZoomPan", {
         zoom_mode = mode,
         kopt_zoom_factor = factor or zooming.kopt_zoom_factor or 1,
     }, true))
     self.ui:handleEvent(Event:new("SetZoomMode", mode, "koptlistener"))
     self:refreshZoomNow()
+    -- 恢复后强制把可视窗口按新 dimen 复位到页首，避免 visible_area 残留横屏误差
+    local view = self.ui.view
+    if view and view.recalculate then view:recalculate() end
 end
 
 -- 捏合(pinch)：转横屏 + 上下拼页；张开(spread)：恢复单页 + 转回竖屏
@@ -1055,6 +1067,14 @@ function ComicAssistant:onSpreadGesture(ges)
     self:_diag("spread pages " .. (want_on and "ON" or "OFF"))
     self:installSpreadHook()
     self:installPageTurnHook()
+    -- 拼页由 drawSpreadPages 自己算 zoom；进入拼页前抓一次当前竖屏的系统缩放，
+    -- 覆盖可能来自其它会话/横屏态的旧快照，确保退出拼页恢复竖屏时页宽准确，
+    -- 不会因缩放误差导致一次翻页要点两次。
+    if want_on and not isLandscape() and self.ui.zooming then
+        G_reader_settings:delSetting(SETTING_SYSTEM_ZOOM_MODE)
+        G_reader_settings:delSetting(SETTING_SYSTEM_ZOOM_FACTOR)
+        self:captureSystemZoom(self.ui.zooming)
+    end
     -- 拼页状态已设好，下面的旋转事件里 onSetRotationMode 会据此跳过缩放恢复；不改当前页码
     if want_on and not isLandscape() then
         self:rotateScreen(false) -- 竖 → 横（顺时针一档）
