@@ -1052,9 +1052,6 @@ function ComicAssistant:restoreSystemZoom()
     }, true))
     self.ui:handleEvent(Event:new("SetZoomMode", mode, "koptlistener"))
     self:refreshZoomNow()
-    -- 恢复后强制把可视窗口按新 dimen 复位到页首，避免 visible_area 残留横屏误差
-    local view = self.ui.view
-    if view and view.recalculate then view:recalculate() end
 end
 
 -- 捏合(pinch)：转横屏 + 上下拼页；张开(spread)：恢复单页 + 转回竖屏
