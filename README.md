@@ -14,6 +14,12 @@ KOReader 漫画阅读辅助插件，纯运行时实现，不修改系统文件�
 - **屏幕下方 1/5 下拉全刷**：清除墨水屏残影（兼容快滑 swipe 与慢滑 pan）。
 - **总开关**：主菜单「工具 → 漫画助手」左侧复选框。
 
+## 实机效果
+
+Kobo Daylight (186) 实机截图（实时自动灰度 + 锐化，捏合跨页拼接）：
+
+![实机效果](docs/screen_current.png)
+
 ## 安装
 
 将 zip 解压到 `koreader/plugins/`（zip 内已含 `comicassistant.koplugin` 目录），重启 KOReader。
