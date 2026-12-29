@@ -928,9 +928,9 @@ function ComicAssistant:onDragPan(ges)
     end
     -- 统一用起终点位移：KOReader 横屏已把 start_pos/pos/relative 旋转到屏幕坐标，
     -- 但部分设备上 relative 未同步旋转（或旋转方向不同），起终点最可靠。
+    if not self:dragPanActive() then return false end
     local dx, dy = gesDelta(ges)
     self:_diag("onDragPan called, delta=" .. dx .. "," .. dy)
-    if not self:dragPanActive() then return false end
     -- 水平移动是翻页手势，不记录、不接管
     if not isVerticalSwipe(dx, dy) then
         self._drag_dx, self._drag_dy = nil, nil
