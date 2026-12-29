@@ -16,9 +16,13 @@ KOReader 漫画阅读辅助插件，纯运行时实现，不修改系统文件�
 
 ## 实机效果
 
-Kobo Daylight (186) 实机截图（实时自动灰度 + 锐化，捏合跨页拼接）：
+Kobo Daylight (186) 实机效果对比（同一页 p72，左：关闭插件的原始渲染；右：开启实时自动灰度 + 锐化后）：
 
-![实机效果](docs/screen_current.png)
+![开启前后对比](docs/compare_before_after.png)
+
+捏合跨页拼接实机截图（顺时针旋转至横屏阅读方向）：
+
+![跨页拼接效果](docs/screen_current.png)
 
 ## 安装
 
