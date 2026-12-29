@@ -21,6 +21,23 @@ local ffi = require("ffi")
 local logger = require("logger")
 local _ = require("gettext")
 
+-- UI 语言：KOReader 界面语言为中文 → 中文菜单/文案，否则英文。
+-- 语言来源：设置项 language；未设置（跟随系统）时用 gettext 当前语言
+-- （pcall 包裹：gettext 在 stub 环境可能是纯函数，取不到 current_lang）。
+local function isZhUi()
+    local lang = G_reader_settings and G_reader_settings:readSetting("language")
+    if not lang or lang == "C" then
+        local ok, cur = pcall(function() return _.current_lang end)
+        lang = ok and cur or nil
+    end
+    return tostring(lang or ""):find("^zh") ~= nil
+end
+
+local function L(zh, en)
+    if isZhUi() then return zh end
+    return en
+end
+
 if not pcall(ffi.typeof, "uint8_t") then
     ffi.cdef("typedef unsigned char uint8_t;")
 end
@@ -1337,14 +1354,14 @@ function ComicAssistant:showAutoGrayStrengthDialog()
     local SpinWidget = require("ui/widget/spinwidget")
     local cur = self:autoGrayStrength()
     UIManager:show(SpinWidget:new{
-        title_text = _("实时自动灰度强度"),
-        info_text = _("100% 为完整黑场校正效果；数值越小越接近原图。"),
+        title_text = L("实时自动灰度强度", "Auto grayscale strength"),
+        info_text = L("100% 为完整黑场校正效果；数值越小越接近原图。", "100% applies full black-level correction; lower values stay closer to the original image."),
         value = cur,
         value_min = 0, value_max = 100, value_step = 5, value_hold_step = 10,
         default_value = DEFAULT_AUTO_GRAY_STRENGTH,
         unit = "%",
-        ok_text = _("确定"),
-        cancel_text = _("取消"),
+        ok_text = L("确定", "OK"),
+        cancel_text = L("取消", "Cancel"),
         callback = function(widget)
             local v = widget and widget.value or cur
             G_reader_settings:saveSetting(SETTING_AUTO_GRAY_STRENGTH, v)
@@ -1359,13 +1376,14 @@ function ComicAssistant:showSharpenLevelDialog()
     local SpinWidget = require("ui/widget/spinwidget")
     local cur = self:sharpenLevel()
     UIManager:show(SpinWidget:new{
-        title_text = _("实时锐化强度"),
-        info_text = _("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。"),
+        title_text = L("实时锐化强度", "Sharpening strength"),
+        info_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。",
+            "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 200-350% usually works well on e-ink."),
         value_index = cur,
         value_table = SHARPEN_LEVELS,
         default_value = DEFAULT_SHARPEN_LEVEL,
-        ok_text = _("确定"),
-        cancel_text = _("取消"),
+        ok_text = L("确定", "OK"),
+        cancel_text = L("取消", "Cancel"),
         callback = function(widget)
             local lv = widget and widget.value_index or cur
             G_reader_settings:saveSetting(SETTING_SHARPEN_LEVEL, lv)
@@ -1381,11 +1399,12 @@ function ComicAssistant:showAbout()
     local InfoMessage = require("ui/widget/infomessage")
     local meta = dofile(self.path .. "/_meta.lua")
     UIManager:show(InfoMessage:new{
-        title_text = _("关于漫画助手"),
+        title_text = L("关于漫画助手", "About Comic Assistant"),
         show_icon = false,
         text = string.format("%s v%s\n\n%s",
-            meta.fullname, meta.version,
-            _("漫画阅读辅助插件：右侧边缘上下滑旋转、横屏双指缩放记忆、横屏单指拖动、捏合拼页、实时自动灰度黑场校正与 3x3 锐化（NEON 原生加速 + DocCache 增强页缓存）、屏幕下方 1/5 下拉全屏刷新。\n纯运行时实现，不修改系统文件。")),
+            L("漫画助手", "Comic Assistant"), meta.version,
+            L("漫画阅读辅助插件：右侧边缘上下滑旋转、横屏双指缩放记忆、横屏单指拖动、捏合拼页、实时自动灰度黑场校正与 3x3 锐化（NEON 原生加速 + DocCache 增强页缓存）、屏幕下方 1/5 下拉全屏刷新。\n纯运行时实现，不修改系统文件。",
+              "A comic reading assistant: right-edge swipe rotation, landscape pinch zoom memory, landscape single-finger drag, pinch-to-stitch spreads, real-time auto grayscale (black-level correction) and 3x3 sharpening (C/NEON native acceleration + DocCache enhanced-page cache), and bottom 1/5 pull-down full refresh.\nRuns entirely at runtime; modifies no system files.")),
     })
 end
 
@@ -1401,45 +1420,50 @@ function ComicAssistant:addToMainMenu(menu_items)
     -- 与极速翻页一致：主菜单项自带复选框，点左侧方框直接开关；
     -- 点文字进子菜单（不再单独占一行「启用漫画助手」）。
     menu_items.comicassistant = {
-        text = _("漫画助手"),
+        text = L("漫画助手", "Comic Assistant"),
         sorting_hint = "tools",
         checked_func = function() return masterEnabled() end,
         checkmark_callback = function()
             self:toggleSetting(SETTING_MASTER)
         end,
-        help_text = _("点左侧方框启用/关闭漫画助手；关闭后所有手势、画质增强与缓存均不生效。点文字进入设置子菜单。"),
+        help_text = L("点左侧方框启用/关闭漫画助手；关闭后所有手势、画质增强与缓存均不生效。点文字进入设置子菜单。",
+            "Tap the left checkbox to enable/disable Comic Assistant; when off, all gestures, image enhancement and caching are inactive. Tap the text to open the settings submenu."),
         sub_item_table = {
             {
-                text = _("实时自动灰度（黑场校正）"),
-                help_text = _("按 KCC autolevel 算法对每页实时计算黑点（暗部众数与暗部 8% 分位取较大者），把发灰的墨色拉成纯黑并增强对比。仅在漫画/PDF 等分页文档的分页模式生效；每次翻页/重绘都会重新计算。"),
+                text = L("实时自动灰度（黑场校正）", "Real-time auto grayscale (black-level correction)"),
+                help_text = L("按 KCC autolevel 算法对每页实时计算黑点（暗部众数与暗部 8% 分位取较大者），把发灰的墨色拉成纯黑并增强对比。仅在漫画/PDF 等分页文档的分页模式生效；每次翻页/重绘都会重新计算。",
+                    "Computes the black point per page using the KCC autolevel algorithm (max of the dark-tone mode and the 8th percentile) to turn washed-out ink into pure black and improve contrast. Only applies to paginated documents (CBZ/PDF, etc.) in paged mode; recomputed on every page turn or redraw."),
                 checked_func = function() return self:autoGrayEnabled() end,
                 callback = function() self:toggleSetting(SETTING_AUTO_GRAY) end,
             },
             {
                 text_func = function()
-                    return string.format(_("实时自动灰度强度：%d%%"), self:autoGrayStrength())
+                    return string.format(L("实时自动灰度强度：%d%%", "Auto grayscale strength: %d%%"), self:autoGrayStrength())
                 end,
-                help_text = _("100% 为完整黑场校正效果；数值越小越接近原图。"),
+                help_text = L("100% 为完整黑场校正效果；数值越小越接近原图。", "100% applies full black-level correction; lower values stay closer to the original image."),
                 keep_menu_open = true,
                 callback = function() self:showAutoGrayStrengthDialog() end,
             },
             {
-                text = _("实时锐化（线条增强）"),
-                help_text = _("对每页做 3x3 锐化（unsharp），增强线条与网点边缘。实时计算在 186 上约 120ms/页；仅在漫画/PDF 等分页文档的分页模式生效。"),
+                text = L("实时锐化（线条增强）", "Real-time sharpening (line enhancement)"),
+                help_text = L("对每页做 3x3 锐化（unsharp），增强线条与网点边缘。实时计算在 186 上约 120ms/页；仅在漫画/PDF 等分页文档的分页模式生效。",
+                    "Applies a 3x3 unsharp mask per page to sharpen lines and halftone edges. About 120 ms/page on Kobo 186; only applies to paginated documents (CBZ/PDF, etc.) in paged mode."),
                 checked_func = function() return self:sharpenEnabled() end,
                 callback = function() self:toggleSetting(SETTING_SHARPEN) end,
             },
             {
                 text_func = function()
-                    return string.format(_("实时锐化强度：%d%%（%d/10 挡）"), self:sharpenStrength(), self:sharpenLevel())
+                    return string.format(L("实时锐化强度：%d%%（%d/10 挡）", "Sharpening strength: %d%% (%d/10 levels)"), self:sharpenStrength(), self:sharpenLevel())
                 end,
-                help_text = _("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。"),
+                help_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。",
+                    "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 200-350% usually works well on e-ink."),
                 keep_menu_open = true,
                 callback = function() self:showSharpenLevelDialog() end,
             },
             {
-                text = _("右侧上/下拉：旋转屏幕"),
-                help_text = _("在屏幕右侧边缘下拉逆时针旋转屏幕、上拉顺时针旋转屏幕。"),
+                text = L("右侧上/下拉：旋转屏幕", "Right-edge swipe up/down: rotate screen"),
+                help_text = L("在屏幕右侧边缘下拉逆时针旋转屏幕、上拉顺时针旋转屏幕。",
+                    "Pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise."),
                 checked_func = function() return self:rotateEdgeEnabled() end,
                 callback = function()
                     G_reader_settings:saveSetting("comicassistant_rotate_edge", not self:rotateEdgeEnabled())
@@ -1447,28 +1471,35 @@ function ComicAssistant:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("横屏双指扩大/缩小：缩放页面（记忆横屏比例）"),
-                help_text = _("仅在横屏、漫画/PDF 等分页文档生效；旋转回横屏时自动恢复记忆的横屏比例，切回竖屏则恢复系统原本的缩放设置（如适应整页）。"),
+                text = L("横屏双指扩大/缩小：缩放页面（记忆横屏比例）", "Landscape pinch zoom: zoom page (remembers landscape level)"),
+                help_text = L("仅在横屏、漫画/PDF 等分页文档生效；旋转回横屏时自动恢复记忆的横屏比例，切回竖屏则恢复系统原本的缩放设置（如适应整页）。",
+                    "Only applies in landscape mode to paginated documents (CBZ/PDF, etc.); restores the remembered landscape zoom level when rotating back to landscape and restores the original system setting (e.g. fit page) when returning to portrait."),
                 checked_func = function() return settingEnabled(SETTING_PINCH) end,
                 callback = function() self:toggleSetting(SETTING_PINCH) end,
             },
             {
-                text = _("横屏单指拖动：移动视图（松手刷新）"),
-                help_text = _("仅在横屏、分页文档的分页模式生效；拖动过程中不刷新屏幕，松手时一次性移动视图并刷新，以适应墨水屏。连续滚动模式下不接管，回落原生行为。"),
+                text = L("横屏单指拖动：移动视图（松手刷新）", "Landscape single-finger drag: pan view (refresh on release)"),
+                help_text = L("仅在横屏、分页文档的分页模式生效；拖动过程中不刷新屏幕，松手时一次性移动视图并刷新，以适应墨水屏。连续滚动模式下不接管，回落原生行为。",
+                    "Only applies in landscape mode to paginated documents in paged mode; no redraw during the drag, with a single pan and refresh on release for e-ink. In continuous scrolling mode, native behavior is kept."),
                 checked_func = function() return settingEnabled(SETTING_DRAG_PAN) end,
                 callback = function() self:toggleSetting(SETTING_DRAG_PAN) end,
             },
             {
-                text = _("捏合：转横屏跨页拼接"),
-                help_text = _("分页文档中双指捏合：保持当前页不变并转横屏，当前页与前一页去白边无缝拼接（翻页一次一对；具体左右顺序由下方「阅读顺序」决定）；双指张开：恢复单页并转回竖屏。仅对 CBZ/PDF 等分页文档生效。"),
+                text = L("捏合：转横屏跨页拼接", "Pinch: switch to landscape and stitch spread"),
+                help_text = L("分页文档中双指捏合：保持当前页不变并转横屏，当前页与前一页去白边无缝拼接（翻页一次一对；具体左右顺序由下方「阅读顺序」决定）；双指张开：恢复单页并转回竖屏。仅对 CBZ/PDF 等分页文档生效。",
+                    "Pinch in on a paginated document: rotate to landscape and seamlessly stitch the current and previous pages after trimming white margins (one spread per page turn; left/right order set by Reading order below). Spread fingers: return to a single page in portrait. Only applies to paginated documents (CBZ/PDF, etc.)."),
                 checked_func = function() return settingEnabled(SETTING_SPREAD) end,
                 callback = function() self:toggleSetting(SETTING_SPREAD) end,
             },
             {
                 text_func = function()
-                    return _("阅读顺序：") .. (self:spreadOrder() == "rtl" and _("从右往左（日漫）") or _("从左往右"))
+                    return L("阅读顺序：", "Reading order: ") ..
+                        (self:spreadOrder() == "rtl"
+                            and L("从右往左（日漫）", "Right to left (Japanese manga)")
+                            or L("从左往右", "Left to right"))
                 end,
-                help_text = _("决定捏合拼接时两页的位置：从右往左＝前一页在右、当前页在左（先读右后读左）；从左往右＝前一页在左、当前页在右（先读左后读右）。点击立即切换并保持菜单打开。"),
+                help_text = L("决定捏合拼接时两页的位置：从右往左＝前一页在右、当前页在左（先读右后读左）；从左往右＝前一页在左、当前页在右（先读左后读右）。点击立即切换并保持菜单打开。",
+                    "Sets the page positions when stitching spreads: right to left = previous page on the right, current page on the left; left to right = previous page on the left, current page on the right. Tap to switch immediately without closing the menu."),
                 keep_menu_open = true,
                 callback = function(touch_menu)
                     G_reader_settings:saveSetting(SETTING_SPREAD_ORDER, self:spreadOrder() == "rtl" and "ltr" or "rtl")
@@ -1482,13 +1513,14 @@ function ComicAssistant:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("屏幕下方 1/5 下拉全屏刷新"),
-                help_text = _("在屏幕下方 1/5 区域向下滑动，强制全屏刷新清除墨水屏残影；右侧边缘下拉仍为旋转，互不冲突。"),
+                text = L("屏幕下方 1/5 下拉全屏刷新", "Bottom 1/5 pull-down full refresh"),
+                help_text = L("在屏幕下方 1/5 区域向下滑动，强制全屏刷新清除墨水屏残影；右侧边缘下拉仍为旋转，互不冲突。",
+                    "Swipe down in the bottom 1/5 of the screen to force a full refresh and clear e-ink ghosting; right-edge pull-down still rotates and does not conflict."),
                 checked_func = function() return settingEnabled(SETTING_SWIPE_FULL_REFRESH) end,
                 callback = function() self:toggleSetting(SETTING_SWIPE_FULL_REFRESH) end,
             },
             {
-                text = _("关于"),
+                text = L("关于", "About"),
                 separator = true,
                 callback = function() self:showAbout() end,
             },

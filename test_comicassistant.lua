@@ -997,4 +997,17 @@ do
     SAVED.comicassistant_rotate_edge = nil
 end
 
+-- 双语菜单：非中文界面语言自动切英文
+do
+    local menu_items = {}
+    SAVED.language = "en"
+    inst:addToMainMenu(menu_items)
+    assert(menu_items.comicassistant.text == "Comic Assistant", "English main menu title")
+    assert(menu_items.comicassistant.sub_item_table[1].text:find("Auto grayscale"), "English submenu item")
+    SAVED.language = "zh_CN"
+    inst:addToMainMenu(menu_items)
+    assert(menu_items.comicassistant.text == "漫画助手", "Chinese main menu title")
+    SAVED.language = nil
+end
+
 print("comicassistant self-check: all assertions passed")
