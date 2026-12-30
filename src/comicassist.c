@@ -9,6 +9,7 @@
 #define HWCAP_NEON (1 << 12)
 #endif
 extern void ca_sharpen_neon(uint8_t *data, int stride, int x0, int y0, int w, int h, int strength);
+extern void ca_denoise_neon(uint8_t *data, int stride, int x0, int y0, int w, int h, int strength, int passes);
 static int has_neon(void)
 {
     static int cached = -1;
@@ -124,6 +125,121 @@ int ca_auto_gray(uint8_t *data, int stride, int x0, int y0, int w, int h, int st
         for (int c = 0; c < w; c++) row[c] = lut[row[c]];
     }
     return 1;
+}
+
+/* Edge-preserving sigma filter (3x3), in place.
+ * For each interior pixel c: average c and its 8 neighbours, but only count a
+ * neighbour n when |n - c| <= CA_DENOISE_T. Then blend by strength/100:
+ *     out = c + round((avg - c) * strength / 100),  avg = round(sum / cnt)
+ * Flat areas (noise/grain/blocking) smooth fully; line art and screentones are
+ * excluded across edges because their step exceeds the threshold; symmetric
+ * linear ramps average back to the centre, so gradients survive intact.
+ * Border rows/cols are left untouched (same semantics as the Lua fallback).
+ * strength in 0..100, passes 1 (normal) or 2 (stronger: clears the residual
+ * halo of pixels 2px from a line, at the cost of a second scan).
+ */
+#define CA_DENOISE_T 24
+/* avg = (sum + cnt/2) / cnt without a runtime integer division (ARMv7-A has no
+ * hardware udiv; gcc emits an __aeabi_uidiv libcall per pixel, ~3x slower in
+ * practice). ceil(65536/cnt) reciprocal, verified exact for cnt 1..9 and
+ * sum 0..2295 (9*255).
+ */
+static const uint32_t ca_avg_recip[10] = {
+    0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192, 7282
+};
+
+/* One output row from three input rows (prev/cur/next) — scalar reference.
+ * Writes out[0..w-1]; columns 0 and w-1 copy cur's value (untouched border). */
+static void ca_denoise_row_scalar(const uint8_t *prev, const uint8_t *cur,
+                                  const uint8_t *next, uint8_t *out,
+                                  int w, int strength)
+{
+    out[0] = cur[0];
+    out[w - 1] = cur[w - 1];
+    for (int c = 1; c < w - 1; c++) {
+        const int cc = cur[c];
+        int sum = cc, cnt = 1;
+        int v;
+#define CA_ACC(v) do { int t_ = (v); int d_ = t_ - cc; if (d_ <= CA_DENOISE_T && -d_ <= CA_DENOISE_T) { sum += t_; cnt++; } } while (0)
+        CA_ACC(prev[c - 1]); CA_ACC(prev[c]); CA_ACC(prev[c + 1]);
+        CA_ACC(cur[c - 1]);                   CA_ACC(cur[c + 1]);
+        CA_ACC(next[c - 1]); CA_ACC(next[c]); CA_ACC(next[c + 1]);
+#undef CA_ACC
+        v = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_avg_recip[cnt]) >> 16);
+        int d = (v - cc) * strength;
+        /* branchless round-half-away-from-zero: (d>>31)|1 is -1 or +1 */
+        int res = cc + (d + ((d >> 31) | 1) * 50) / 100;
+        if (res < 0) res = 0; else if (res > 255) res = 255;
+        out[c] = (uint8_t)res;
+    }
+}
+
+typedef void (*ca_row_fn)(const uint8_t *prev, const uint8_t *cur, const uint8_t *next,
+                          uint8_t *out, int w, int strength);
+
+/* Shared streaming driver for the scalar and NEON row kernels.
+ * passes == 1: classic sliding window over the image rows, writing back in
+ *   place (rows are only overwritten after their neighbours were copied).
+ * passes == 2: two-stage pipeline in O(w) memory. Pass-1 rows are produced one
+ *   row ahead into a 3-row ring (A), and pass 2 consumes A[y-1], A[y], A[y+1]
+ *   to overwrite data row y. Pass-1 reads original data rows y..y+2, which are
+ *   still untouched at that point, so no full-image copy is needed.
+ * Border rows and columns stay untouched, exactly like two sequential calls
+ * of the single-pass filter.
+ */
+void ca_denoise_stream(uint8_t *data, int stride, int x0, int y0, int w, int h,
+                       int strength, int passes, ca_row_fn rowfn)
+{
+    if (!data || w < 3 || h < 3 || strength <= 0) return;
+    if (passes < 1) passes = 1;
+    if (passes > 2) passes = 2;
+    uint8_t *ring = (uint8_t *)malloc((size_t)w * 3);
+    if (!ring) return;
+    uint8_t *r0 = ring, *r1 = ring + w, *r2 = ring + 2 * w;
+    const int y_end = y0 + h;
+#define CA_ROW(y) (data + (size_t)stride * (y) + x0)
+
+    if (passes == 1) {
+        memcpy(r0, CA_ROW(y0), (size_t)w);
+        memcpy(r1, CA_ROW(y0 + 1), (size_t)w);
+        uint8_t *prev = r0, *cur = r1, *next = r2, *tmp;
+        for (int y = y0 + 1; y < y_end - 1; y++) {
+            uint8_t *out = CA_ROW(y);
+            memcpy(next, out + stride, (size_t)w);
+            rowfn(prev, cur, next, out, w, strength);
+            tmp = prev; prev = cur; cur = next; next = tmp;
+        }
+    } else {
+        /* A ring: P1(y-1), P1(y), P1(y+1) */
+        uint8_t *ap = r0, *ac = r1, *an = r2, *tmp;
+        memcpy(ap, CA_ROW(y0), (size_t)w);                       /* P1(y0) = original border row */
+        rowfn(CA_ROW(y0), CA_ROW(y0 + 1), CA_ROW(y0 + 2), ac, w, strength); /* P1(y0+1) */
+        for (int y = y0 + 1; y < y_end - 1; y++) {
+            if (y + 1 == y_end - 1) {
+                memcpy(an, CA_ROW(y_end - 1), (size_t)w);        /* P1(last) = original border row */
+            } else {
+                rowfn(CA_ROW(y), CA_ROW(y + 1), CA_ROW(y + 2), an, w, strength);
+            }
+            rowfn(ap, ac, an, CA_ROW(y), w, strength);
+            tmp = ap; ap = ac; ac = an; an = tmp;
+        }
+    }
+#undef CA_ROW
+    free(ring);
+}
+
+void ca_denoise(uint8_t *data, int stride, int x0, int y0, int w, int h,
+                int strength, int passes)
+{
+    if (!data || w < 3 || h < 3 || strength <= 0) return;
+    if (strength > 100) strength = 100;
+#ifdef HAVE_NEON
+    if (has_neon()) {
+        ca_denoise_neon(data, stride, x0, y0, w, h, strength, passes);
+        return;
+    }
+#endif
+    ca_denoise_stream(data, stride, x0, y0, w, h, strength, passes, ca_denoise_row_scalar);
 }
 
 /* Auto-gray + sharpen: two passes with NEON LUT + NEON unsharp. */
