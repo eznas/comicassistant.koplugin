@@ -1449,10 +1449,10 @@ function ComicAssistant:showAbout()
     UIManager:show(InfoMessage:new{
         title_text = L("关于漫画助手", "About Comic Assistant"),
         show_icon = false,
-        text = string.format("%s v%s\n\n%s",
+        text = string.format("%s v%s\n\n%s\n\nhttps://github.com/eznas/comicassistant.koplugin",
             L("漫画助手", "Comic Assistant"), meta.version,
-            L("漫画阅读辅助插件：右侧边缘上下滑旋转、横屏双指缩放记忆、横屏单指拖动、捏合拼页、实时自动灰度黑场校正与 3x3 锐化（NEON 原生加速 + DocCache 增强页缓存）、屏幕下方 1/5 下拉全屏刷新。\n纯运行时实现，不修改系统文件。",
-              "A comic reading assistant: right-edge swipe rotation, landscape pinch zoom memory, landscape single-finger drag, pinch-to-stitch spreads, real-time auto grayscale (black-level correction) and 3x3 sharpening (C/NEON native acceleration + DocCache enhanced-page cache), and bottom 1/5 pull-down full refresh.\nRuns entirely at runtime; modifies no system files.")),
+            L("漫画阅读辅助插件，纯运行时实现，不修改系统文件。",
+              "A comic reading assistant. Runs at runtime; modifies no system files.")),
     })
 end
 
