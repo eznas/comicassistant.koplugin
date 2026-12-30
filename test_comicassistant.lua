@@ -757,11 +757,11 @@ do
     -- 默认关闭；菜单开关切换
     SAVED.comicassistant_auto_gray = nil
     local inst3 = newInstance()
-    assert(inst3:autoGrayEnabled() == false, "auto gray default off")
-    inst3:toggleSetting("comicassistant_auto_gray")
-    assert(inst3:autoGrayEnabled() == true, "toggle must turn on")
+    assert(inst3:autoGrayEnabled() == true, "auto gray default on")
     inst3:toggleSetting("comicassistant_auto_gray")
     assert(inst3:autoGrayEnabled() == false, "toggle must turn off")
+    inst3:toggleSetting("comicassistant_auto_gray")
+    assert(inst3:autoGrayEnabled() == true, "toggle must turn on")
 end
 
 -- 17) 实时锐化：十字 unsharp、边界不动、强度与开关、绘制钩子接入
@@ -837,11 +837,11 @@ do
     SAVED.comicassistant_sharpen = nil
     local inst3 = newInstance()
     inst3:installMenuCloseHook()
-    assert(inst3:sharpenEnabled() == false, "sharpen default off")
-    inst3:toggleSetting("comicassistant_sharpen")
-    assert(inst3:sharpenEnabled() == true, "toggle must turn sharpen on")
+    assert(inst3:sharpenEnabled() == true, "sharpen default on")
     inst3:toggleSetting("comicassistant_sharpen")
     assert(inst3:sharpenEnabled() == false, "toggle must turn sharpen off")
+    inst3:toggleSetting("comicassistant_sharpen")
+    assert(inst3:sharpenEnabled() == true, "toggle must turn sharpen on")
 
     -- 模拟菜单打开状态：强度改变先挂起刷新，菜单关闭后才真正 setDirty
     inst3.ui.menu.menu_container = { { updateItems = function() end } }
@@ -1067,7 +1067,7 @@ do
     end
     assert(has_swipe_item, "swipe full refresh menu item present")
     local st = root.sub_item_table
-    assert(#st == 11 and st.max_per_page >= #st, "submenu items must fit on one page (max_per_page >= #items), got " .. #st)
+    assert(#st == 13 and st.max_per_page >= #st, "submenu items must fit on one page (max_per_page >= #items), got " .. #st)
     SAVED.comicassistant_auto_gray = true
     SAVED.comicassistant_sharpen = true
     assert(st[1].checked_func() == true and type(st[2].text_func) == "function" and st[2].text_func():find("强度"),
@@ -1075,11 +1075,12 @@ do
     assert(st[3].checked_func() == true and type(st[4].text_func) == "function" and st[4].text_func():find("强度"),
            "sharpen strength right after sharpen")
     SAVED.comicassistant_auto_gray = false
-    assert(st[5].text == "右侧上/下拉：旋转屏幕" and st[5].checked_func, "merged rotate menu item at index 5")
+    assert(st[5].text == "长条漫自动检测分屏" and st[5].checked_func, "webtoon auto split menu item at index 5")
+    assert(st[7].text == "右侧上/下拉：旋转屏幕" and st[7].checked_func, "merged rotate menu item at index 7")
     SAVED.comicassistant_rotate_edge = nil
     assert(inst:rotateEdgeEnabled() == true, "rotate edge default on")
-    assert(st[5].checked_func() == true, "merged rotate checked_func on")
-    st[5].callback()
+    assert(st[7].checked_func() == true, "merged rotate checked_func on")
+    st[7].callback()
     assert(inst:rotateEdgeEnabled() == false and SAVED.comicassistant_rotate_edge == false, "merged rotate toggle off")
     SAVED.comicassistant_rotate_edge = nil
 end
@@ -1095,6 +1096,85 @@ do
     SAVED.language = "zh_CN"
     bi:addToMainMenu(menu_items)
     assert(menu_items.comicassistant.text == "漫画助手", "Chinese main menu title")
+end
+
+-- 长条漫白缝 DP 分页与分段翻页自检
+do
+    local plan = ComicAssistant.webtoonPlanPages
+    -- 构造 4000 行：4 块 900 行墨区 + 3 条 80 行白缝，宽 800、屏 800x1200（目标段高 1200）
+    local n = 4000
+    local ink = {}
+    for y = 0, n - 1 do
+        local in_gap = (y >= 900 and y < 980) or (y >= 1880 and y < 1960) or (y >= 2860 and y < 2940)
+        ink[y] = in_gap and 0.0 or 0.8
+    end
+    local pages = plan(ink, n, 1200)
+    assert(#pages >= 3 and #pages <= 5, "expected ~4 pages, got " .. #pages)
+    for i = 1, #pages - 1 do
+        local gap = pages[i][2]
+        assert(ink[gap - 1] < 0.005 and ink[gap] < 0.005, "cut should land in white seam: " .. gap)
+    end
+    assert(pages[1][1] >= 0 and pages[#pages][2] == n, "pages must cover full strip")
+
+    -- 接入实例：第 2 页为 800x4000 长条，其余为普通 800x1200
+    local inst = newInstance()
+    local st_ref = inst.ui.view.state
+    local orig_dims = inst.ui.view.document.getPageDimensions
+    inst.ui.view.document.getPageDimensions = function(d, p, z)
+        if p == 2 then return { w = 800 * z, h = 4000 * z } end
+        return orig_dims(d, p, z)
+    end
+    inst.extractPageInk = function(_, p)
+        local h = (p == 2) and 4000 or 1200
+        local out = {}
+        for y = 0, h - 1 do out[y] = 0.8 end
+        if p == 2 then
+            for y = 900, 979 do out[y] = 0 end
+            for y = 1880, 1959 do out[y] = 0 end
+            for y = 2860, 2939 do out[y] = 0 end
+        end
+        return out
+    end
+    assert(inst:ensureWebtoonPagePlan(1) == nil, "normal page not treated as webtoon")
+    local info = inst:ensureWebtoonPagePlan(2)
+    assert(info and #info.segs >= 3, "long strip page split into multiple segments")
+
+    assert(inst:tryAutoWebtoon() == true and inst._wt_on == true, "auto webtoon turns on for strip doc")
+    assert(inst:webtoonActive() == true, "webtoon mode active")
+    local paging = inst.ui.paging
+    st_ref.page = 1
+    local orig_goto = paging._gotoPage
+    paging._gotoPage = function(p, num)
+        p.current_page = num
+        st_ref.page = num
+    end
+
+    assert(inst:webtoonTurn(paging, 1) == true and st_ref.page == 2 and inst._wt_seg_idx == 1,
+        "turn from 1-seg page 1 advances to page 2 seg 1")
+    inst:webtoonTurn(paging, 1)
+    assert(st_ref.page == 2 and inst._wt_seg_idx == 2, "page 2 seg 2")
+
+    st_ref.rotation = 0
+    inst._wt_cur_page = 2
+    inst._wt_seg_idx = 2
+    inst:locateWebtoonView(inst.ui.view)
+    -- 保持原比例等比缩放（按段截断，不重叠）：宽撑满屏，超屏段等比缩到一屏高
+    local seg2 = info.segs[2]
+    local seg_h2 = seg2.y1 - seg2.y0
+    local expected_zoom = math.min(800 / info.pw, 1200 / seg_h2)
+    assert(math.abs(st_ref.zoom - expected_zoom) < 1e-6, "uniform zoom preserves aspect ratio")
+    assert(math.abs(inst.ui.view.visible_area.w / inst.ui.view.visible_area.h - info.pw / seg_h2) < 0.01,
+        "visible_area aspect ratio matches segment aspect ratio")
+    assert(inst.ui.view.visible_area.w <= 800 and inst.ui.view.visible_area.h <= 1200,
+        "segment fits within screen bounds")
+
+    SAVED.comicassistant_webtoon_split = false
+    assert(inst:webtoonActive() == false, "webtoon setting off disables mode")
+    SAVED.comicassistant_webtoon_split = true
+    inst._wt_on = true
+    inst:webtoonTurn(paging, -1)
+    assert(st_ref.page == 2 and inst._wt_seg_idx == 1, "backward turn goes back a segment")
+    paging._gotoPage = orig_goto
 end
 
 print("comicassistant self-check: all assertions passed")

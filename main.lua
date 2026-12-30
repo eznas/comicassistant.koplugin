@@ -57,6 +57,9 @@ local function loadNativeLib(plugin_dir)
                     int ca_auto_gray(uint8_t *data, int stride, int x0, int y0, int w, int h, int strength, int inverse);
                     void ca_enhance(uint8_t *data, int stride, int x0, int y0, int w, int h,
                                     int ag_strength, int inverse, int sh_strength);
+                    void ca_row_ink_neon(const uint8_t *data, int stride, int bw, int bh,
+                                         int ex, int ey, int x0, int w, int y_start, int y_end,
+                                         int bpp, float *ink);
                 ]])
                 if not ok2 then return nil end
                 NATIVE_DECLARED = true
@@ -141,12 +144,16 @@ local SETTING_SHARPEN = "comicassistant_sharpen"
 local SETTING_SHARPEN_STRENGTH = "comicassistant_sharpen_strength"
 local SETTING_SHARPEN_LEVEL = "comicassistant_sharpen_level"
 local SETTING_MASTER = "comicassistant_master"
+local SETTING_WEBTOON = "comicassistant_webtoon_split"
+local SETTING_WEBTOON_ON = "comicassistant_webtoon_on"
 local SETTING_SWIPE_FULL_REFRESH = "comicassistant_swipe_full_refresh"
--- 默认关闭的开关（其余开关默认开启；下拉全刷默认开）
-local DEFAULT_OFF_SETTINGS = {
-    [SETTING_AUTO_GRAY] = true,
-    [SETTING_SHARPEN] = true,
-}
+local WEBTOON_MIN_ASPECT = 2.2      -- 页高/页宽 >= 2.2 才视为长条漫候选
+local WEBTOON_SAMPLE_W = 32         -- 与 zip2cbz 一致的 32 列缩略行墨量
+local WT_INK_WHITE = 0.005
+local WT_MIN_SEAM = 8
+local WT_OVERLAP = 20
+-- 默认关闭的开关（自动灰度、锐化及其余开关均默认开启）
+local DEFAULT_OFF_SETTINGS = {}
 -- 记录插件接管前的系统缩放设置（竖屏恢复用）
 local SETTING_SYSTEM_ZOOM_MODE = "comicassistant_system_zoom_mode"
 local SETTING_SYSTEM_ZOOM_FACTOR = "comicassistant_system_zoom_factor"
@@ -155,7 +162,7 @@ local MIN_ZOOM = 0.1
 local MAX_ZOOM = 10
 local ZOOM_STEP = 0.1
 local DEFAULT_PAN_THRESHOLD = 30 -- dp，横屏拖动触发阈值（原生 35dp）
-local DEFAULT_AUTO_GRAY_STRENGTH = 100 -- 百分比，100 = KCC autolevel 完整效果
+local DEFAULT_AUTO_GRAY_STRENGTH = 60 -- 百分比，默认 60%，避免过强对比导致残影加重
 -- 锐化 10 挡：50..500%，步长 50（每挡 +50%）
 local SHARPEN_LEVELS = { 50, 100, 150, 200, 250, 300, 350, 400, 450, 500 }
 local DEFAULT_SHARPEN_LEVEL = 4 -- 对应 200%
@@ -217,9 +224,11 @@ function ComicAssistant:init()
     self:registerComicTouchZones()
     self:applyPanThreshold()
     self:installSpreadHook()
+    self:installZoomHook()
     self:installPageTurnHook()
     self:installMenuCloseHook()
     self:installRenderPageHook()
+    self._wt_on = false -- 分屏开关按书记忆（见 doc_settings），严禁用全局键跨书传染
     if self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
@@ -360,6 +369,9 @@ function ComicAssistant:installPageTurnHook()
     paging._comicassistant_turn_hooked = true
     local plugin = self
     paging.onGotoViewRel = function(p, diff, no_page_turn)
+        if plugin:webtoonActive() and type(diff) == "number" and diff ~= 0 then
+            return plugin:webtoonTurn(p, diff, no_page_turn)
+        end
         if plugin:spreadActive() and type(diff) == "number" and diff ~= 0 then
             local target = plugin:spreadTurnTarget(p.current_page, diff)
             p:setPagePosition(target, 0)
@@ -394,26 +406,126 @@ end
 -- 只包装一次；原函数保存供恢复单页时回落。
 function ComicAssistant:installSpreadHook()
     local view = self.ui.view
-    if not view or view._comicassistant_spread_hooked then return end
-    local orig = view.drawSinglePage
-    view._comicassistant_orig_drawSinglePage = orig
-    view._comicassistant_spread_hooked = true
+    if not view then return end
     local plugin = self
-    view.drawSinglePage = function(v, bb, x, y)
-        if plugin:spreadActive() and v.document then
-            plugin:drawSpreadPages(v, bb, x, y)
-        else
-            orig(v, bb, x, y)
-            plugin:_agDiag("hook-drawSinglePage")
-            -- 缓存模式已在 renderPage 中增强 tile，不再重复处理 Screen.bb
-            if not plugin:cacheEnhanceEnabled() then
-                local va = v.visible_area
-                if va and bb then
-                    local off = v.state and v.state.offset
-                    plugin:applyEnhanceRect(bb, x + (off and off.x or 0),
-                        y + (off and off.y or 0), va.w, va.h)
+    if not view._comicassistant_spread_hooked then
+        local orig = view.drawSinglePage
+        view._comicassistant_orig_drawSinglePage = orig
+        view._comicassistant_spread_hooked = true
+        view.drawSinglePage = function(v, bb, x, y)
+            if plugin:webtoonActive() and v.document then
+                plugin:locateWebtoonView(v)
+                if not plugin:drawWebtoonSegCached(v, bb, x, y) then
+                    orig(v, bb, x, y)
+                end
+                plugin:scheduleWebtoonPrefetch()
+                return
+            elseif plugin:spreadActive() and v.document then
+                plugin:drawSpreadPages(v, bb, x, y)
+            else
+                orig(v, bb, x, y)
+                plugin:_agDiag("hook-drawSinglePage")
+                -- 缓存模式已在 renderPage 中增强 tile，不再重复处理 Screen.bb
+                if not plugin:cacheEnhanceEnabled() then
+                    local va = v.visible_area
+                    if va and bb then
+                        local off = v.state and v.state.offset
+                        plugin:applyEnhanceRect(bb, x + (off and off.x or 0),
+                            y + (off and off.y or 0), va.w, va.h)
+                    end
                 end
             end
+        end
+    end
+    -- 必须在 paintTo 最前面定位：原生 paintTo 先用 visible_area/offset 画页面外框背景，
+    -- 若等 drawSinglePage 才改 visible_area，外框白边与图像位置不一致，缝隙里会露出上一屏残影。
+    if not view._comicassistant_paint_hooked and view.paintTo then
+        local orig_paint = view.paintTo
+        view._comicassistant_orig_paintTo = orig_paint
+        view._comicassistant_paint_hooked = true
+        view.paintTo = function(v, bb, x, y)
+            if plugin:webtoonActive() and v.document and v.ui and v.ui.paging then
+                plugin:syncWebtoonHinting(true)
+                plugin:locateWebtoonView(v)
+            end
+            return orig_paint(v, bb, x, y)
+        end
+    end
+    -- recalculate 纯自维护（绝不调 orig_recalc）：原生 getPageArea 在开启 bbox 时会调 getUsedBBoxDimensions，
+    -- 长条页实测单次扫描原图耗时 5.6~6.0 秒。这里只做定位 + 同步 ReaderPaging 的 ViewRecalculate 事件 + 标脏。
+    if not view._comicassistant_recalc_hooked and view.recalculate then
+        local orig_recalc = view.recalculate
+        view._comicassistant_orig_recalculate = orig_recalc
+        view._comicassistant_recalc_hooked = true
+        view.recalculate = function(v)
+            if plugin:webtoonActive() and v.state and v.state.page then
+                plugin:syncWebtoonHinting(true)
+                v.dialog.dithered = (v.document.hw_dithering == true)
+                if v.dim_area and v.dim_area.clear then v.dim_area:clear() end
+                plugin:locateWebtoonView(v)
+                if v.ui and v.ui.handleEvent and Event then
+                    v.ui:handleEvent(Event:new("ViewRecalculate", v.visible_area, v.page_area))
+                end
+                local dlg = v.dialog
+                if plugin._wt_fast_turn_pending and not (Screen.refreshFast) then plugin._wt_fast_turn_pending = false end
+                UIManager:setDirty(dlg, plugin._wt_fast_turn_pending and "fast" or "partial", nil, plugin._wt_need_dither_refresh or nil)
+                plugin._wt_fast_turn_pending = false
+                return
+            end
+            plugin:syncWebtoonHinting(false)
+            return orig_recalc(v)
+        end
+    end
+end
+
+-- 换源页码卡顿根因拦截：原生 ReaderZooming:onPageUpdate → setZoom() → getZoom() 在 zoom_mode="rows"
+-- 等非 page 模式下会调 getUsedBBoxDimensions 扫描整张 13184px 原图（实测单次 4~6 秒）。
+-- 分屏激活时 getZoom/setZoom 直接返回当前分段的目标等比 zoom，绝不走 bbox 墨迹扫描。
+function ComicAssistant:installZoomHook()
+    local zooming = self.ui.zooming
+    if not zooming or zooming._comicassistant_zoom_hooked then return end
+    local plugin = self
+    local orig_getZoom = zooming.getZoom
+    zooming._comicassistant_orig_getZoom = orig_getZoom
+    zooming._comicassistant_zoom_hooked = true
+    zooming.getZoom = function(z, pageno, ...)
+        if plugin:webtoonActive() and plugin.ui.view and plugin.ui.view.document then
+            local view = plugin.ui.view
+            local p = pageno or z.current_page or view.state.page or 1
+            local info = view.state.rotation == 0 and plugin:ensureWebtoonPagePlan(p) or nil
+            local pw, seg_h
+            if info then
+                local segs = info.segs
+                local idx = (plugin._wt_cur_page == p and plugin._wt_seg_idx) or 1
+                idx = math.max(1, math.min(#segs, idx))
+                pw, seg_h = info.pw, (segs[idx].y1 - segs[idx].y0)
+            else
+                local sz = view.document:getPageDimensions(p, 1, view.state.rotation or 0)
+                if not sz or sz.w <= 0 or sz.h <= 0 then return orig_getZoom(z, pageno, ...) end
+                pw, seg_h = sz.w, sz.h
+            end
+            local zoom = math.min(view.dimen.w / pw, plugin:webtoonViewHeight() / seg_h)
+            return zoom, view.dimen.w / pw, view.dimen.h / seg_h
+        end
+        return orig_getZoom(z, pageno, ...)
+    end
+end
+
+-- 分屏模式下禁用原生 HintPage 预缓存：原生会对后续 2 页同步光栅化 24MB 整页位图（偶发 3~5s 卡死的主因），
+-- 而分屏只读自管分段小位图缓存。关闭时恢复原值。
+function ComicAssistant:syncWebtoonHinting(active)
+    local view = self.ui.view
+    if not view then return end
+    if active then
+        if not view._comicassistant_hint_saved then
+            view._comicassistant_hint_saved = view.hinting == nil and true or view.hinting
+        end
+        view.hinting = false
+        view.use_bbox = false -- 防止原生 getZoom 的 bbox 裁剪改动 page_area
+    else
+        if view._comicassistant_hint_saved ~= nil then
+            view.hinting = view._comicassistant_hint_saved
+            view._comicassistant_hint_saved = nil
         end
     end
 end
@@ -625,6 +737,621 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
         doc:drawPage(bb, px, py, cl, cur, z, rotation, gamma, saturation)
         self:applyEnhanceRect(bb, px, py, cl.w, cl.h)
     end
+end
+
+-- === 长条漫自动检测与分屏（白缝 DP 算法移植自 zip2cbz webtoon_plan_pages） ===
+-- 返回 0-based 区间列表 {{a, b, clean}, ...}（左闭右开，a/b 为源图行号）。
+local function webtoonPlanPages(ink, n, full_h)
+    local white = {}
+    for y = 0, n - 1 do white[y] = ink[y] < WT_INK_WHITE end
+    local first_ink, last_ink = 0, n - 1
+    for y = 0, n - 1 do
+        if not white[y] then first_ink = y break end
+    end
+    for y = n - 1, 0, -1 do
+        if not white[y] then last_ink = y break end
+    end
+    if first_ink >= last_ink then return { { 0, n, true } } end
+
+    local min_h = math.floor(full_h * 0.5 + 0.5)
+    local max_h = math.floor(full_h * (4 / 3) + 0.5)
+    local max_h_stretch = math.floor(max_h * 1.145 + 0.5)
+    local target_h = full_h
+
+    local seam_pts = {}
+    local i = 0
+    while i < n do
+        if white[i] then
+            local j = i
+            while j < n and white[j] do j = j + 1 end
+            if j - i >= WT_MIN_SEAM and i > 0 and j < n then
+                local mid = math.floor((i + j) / 2)
+                for _, p in ipairs({ i + 1, math.floor((i + mid) / 2), mid, math.floor((mid + j) / 2), j - 2 }) do
+                    if p >= i and p < j then seam_pts[p] = true end
+                end
+            end
+            i = j
+        else
+            i = i + 1
+        end
+    end
+
+    local next_ink, prev_ink = { [n] = n, [n + 1] = n }, {}
+    local ls = n
+    for y = n - 1, 0, -1 do
+        if not white[y] then ls = y end
+        next_ink[y] = ls
+    end
+    ls = -1
+    prev_ink[0] = -1
+    for y = 0, n - 1 do
+        if not white[y] then ls = y end
+        prev_ink[y + 1] = ls
+    end
+    local pre = { [0] = 0.0 }
+    for y = 0, n - 1 do pre[y + 1] = pre[y] + ink[y] end
+    local function sm(y, hw)
+        hw = hw or 5
+        local a, b = math.max(0, y - hw), math.min(n, y + hw + 1)
+        return (pre[b] - pre[a]) / math.max(1, b - a)
+    end
+
+    local cand = {}
+    for p in pairs(seam_pts) do cand[p] = true end
+    cand[first_ink], cand[last_ink] = true, true
+    local y = math.max(10, first_ink + 20)
+    local y_end = math.min(n - 10, last_ink)
+    while y < y_end do
+        local a, b = math.max(first_ink, y - 20), math.min(last_ink, y + 20)
+        local best_p, best_v = a, sm(a, 5)
+        for p = a + 1, b do
+            local v = sm(p, 5)
+            if v < best_v then best_p, best_v = p, v end
+        end
+        cand[best_p] = true
+        y = y + 40
+    end
+    local pts = {}
+    for p in pairs(cand) do
+        if p >= first_ink and p <= last_ink then pts[#pts + 1] = p end
+    end
+    table.sort(pts)
+    -- 转成 0-based 数组 pts0[0..m-1]，后续严格对照 Python 下标
+    local m = #pts
+    local pts0, is_seam, cut_pen = {}, {}, {}
+    for idx = 1, m do
+        local p = pts[idx]
+        pts0[idx - 1] = p
+        local seam = seam_pts[p] == true or idx == 1 or idx == m
+        is_seam[idx - 1] = seam
+        cut_pen[idx - 1] = seam and 0.0 or (200.0 + 200.0 * sm(p, 5) ^ 2)
+    end
+
+    local INF = math.huge
+    local cost, prev = {}, {}
+    for k = 0, m - 1 do cost[k], prev[k] = INF, -1 end
+    cost[0] = 0.0
+    local lo = 0
+    for j = 1, m - 1 do
+        local b = pts0[j]
+        local is_last = (j == m - 1)
+        while lo < j - 1 and pts0[lo] < b - max_h_stretch do lo = lo + 1 end
+        local best_c, best_k = INF, -1
+        local cj_pen = (is_seam[j] or is_last) and 0.0 or cut_pen[j]
+        for k = lo, j - 1 do
+            if cost[k] ~= INF then
+                local a = pts0[k]
+                local span_win = b - a
+                if span_win <= max_h_stretch then
+                    local ink_a = next_ink[math.min(n - 1, a)]
+                    local ink_b = prev_ink[math.min(n, b)]
+                    local span_ink = math.max(1, ink_b - ink_a + 1)
+                    if span_ink <= max_h_stretch and (span_win >= min_h or is_last) then
+                        local pen_up = (k == 0 or is_seam[k]) and 0.0 or cut_pen[k] * 0.5
+                        local stretch_pen = span_ink > max_h and 0.01 or 0.0
+                        local dev = math.abs(span_ink - target_h) / target_h
+                            + (math.max(0, span_win - span_ink) / target_h) * 0.4
+                        if is_last and span_ink < min_h then
+                            dev = dev + (min_h - span_ink) / min_h * 2.0
+                        end
+                        local c = cost[k] + dev + stretch_pen + cj_pen + pen_up
+                        if c < best_c - 1e-9 then best_c, best_k = c, k end
+                    end
+                end
+            end
+        end
+        if best_k >= 0 then cost[j], prev[j] = best_c, best_k end
+    end
+
+    local bounds = {}
+    if prev[m - 1] < 0 then
+        local k2 = m - 2
+        while k2 > 0 and prev[k2] < 0 do k2 = k2 - 1 end
+        local seq, cur = { k2 }, k2
+        while cur > 0 and prev[cur] >= 0 do
+            cur = prev[cur]
+            seq[#seq + 1] = cur
+        end
+        -- seq 是逆序，反转
+        local rev = {}
+        for idx = #seq, 1, -1 do rev[#rev + 1] = seq[idx] end
+        seq = rev
+        for idx = 1, #seq - 1 do
+            local a0, b0 = seq[idx], seq[idx + 1]
+            bounds[#bounds + 1] = { pts0[a0], pts0[b0], is_seam[b0] }
+        end
+        if pts0[k2] < last_ink then bounds[#bounds + 1] = { pts0[k2], last_ink + 1, true } end
+    else
+        local seq, k = {}, m - 1
+        while k > 0 and prev[k] >= 0 do
+            seq[#seq + 1] = k
+            k = prev[k]
+        end
+        seq[#seq + 1] = 0
+        local rev = {}
+        for idx = #seq, 1, -1 do rev[#rev + 1] = seq[idx] end
+        seq = rev
+        for idx = 1, #seq - 1 do
+            local a0, b0 = seq[idx], seq[idx + 1]
+            bounds[#bounds + 1] = { pts0[a0], pts0[b0], is_seam[b0] or idx == #seq - 1 }
+        end
+        while #bounds >= 2 do
+            local pa = bounds[#bounds - 1][1]
+            local pb2 = bounds[#bounds][2]
+            local span_ink = prev_ink[math.min(n, pb2)] - next_ink[math.min(n - 1, pa)] + 1
+            if span_ink < min_h and (pb2 - pa) <= max_h_stretch then
+                bounds[#bounds - 1][2] = pb2
+                bounds[#bounds - 1][3] = true
+                bounds[#bounds] = nil
+            else
+                break
+            end
+        end
+    end
+
+    local pages = {}
+    for idx = 1, #bounds do
+        local pa, pb, clean_end = bounds[idx][1], bounds[idx][2], bounds[idx][3]
+        local a_fin = (idx > 1 and not bounds[idx - 1][3]) and math.max(0, pa - math.floor(WT_OVERLAP / 2)) or pa
+        local b_fin
+        if idx == #bounds then
+            b_fin = n
+        else
+            b_fin = clean_end and pb or math.min(n, pb + math.floor(WT_OVERLAP / 2))
+        end
+        if b_fin - a_fin > max_h_stretch + WT_OVERLAP then
+            b_fin = math.min(n, pb + math.max(0, max_h_stretch + WT_OVERLAP - (pb - a_fin)))
+        end
+        pages[#pages + 1] = { a_fin, math.max(a_fin + 1, b_fin), clean_end }
+    end
+    return pages
+end
+ComicAssistant.webtoonPlanPages = webtoonPlanPages
+
+-- 提取一页中间 70% 宽区域的逐行墨量（0..1，暗像素占比）。
+-- 只按原始分辨率渲染子条带，保证 8px 白缝在源像素尺度上不会被缩放抹掉。
+function ComicAssistant:extractPageInk(pageno, pw, ph)
+    local doc = self.ui.view.document
+    local x0 = math.floor(pw * 5 / 32)
+    local w = math.max(8, math.ceil(pw * 22 / 32))
+    -- 快速路径（实测真机 13184px 长条页从 ~2.8s 降到 ~50ms）：
+    -- 一次渲染 96px 宽缩略整页（MuPDF 一次解析整页，只光栅化 ~96×2100 像素），用 NEON 批量算缩略行墨量，
+    -- 再最近邻映射回源像素行号 ph 行供 DP 使用（8px 白缝映射后约 8~18 源行，仍满足白缝判定）。
+    local THUMB_W = 96
+    local zoom = THUMB_W / pw
+    local tw_target = math.max(16, math.floor(pw * zoom + 0.5))
+    local th_target = math.max(1, math.floor(ph * zoom + 0.5))
+    local rect = Geom:new{ x = 0, y = 0, w = tw_target, h = th_target }
+    local ok, tile = pcall(doc.renderPage, doc, pageno, rect, zoom, 0, 1.0, 1.0)
+    if not ok or not tile or not tile.bb then return nil end
+    local b = tile.bb
+    local btype = b:getType()
+    local bpp = (btype == 1 and 1) or ((btype == 4 and 3) or (btype == 5 and 4)) or nil
+    if not bpp or (b.getRotation and b:getRotation() ~= 0) then return nil end
+    local ex, ey = math.floor(tile.excerpt.x or 0), math.floor(tile.excerpt.y or 0)
+    local bw, bh_px = b:getWidth(), b:getHeight()
+    local stride = tonumber(b.stride)
+    local data = ffi.cast(UINT8P, b.data)
+    local th_avail = math.max(1, math.min(th_target, ey + bh_px) - ey)
+    local th_ink = ffi.new("float[?]", th_avail)
+
+    if self._has_ink_neon == nil then
+        local ok_sym, sym = false, nil
+        if self.native then ok_sym, sym = pcall(function() return self.native.ca_row_ink_neon end) end
+        self._has_ink_neon = ok_sym and sym ~= nil
+    end
+    if self._has_ink_neon then
+        -- 缩略宽就是 tw_target，x0=0、w=tw_target 直接按 22/32 列采样
+        self.native.ca_row_ink_neon(data, stride, bw, bh_px, ex, ey, 0, tw_target,
+            ey, ey + th_avail, bpp, th_ink)
+    else
+        for ty = 0, th_avail - 1 do
+            local row = data + stride * (ey + ty)
+            local dark, cnt = 0, 0
+            for c = 5, 26 do
+                local col = math.floor(c * tw_target / 32 + 0.5) - ex
+                if col >= 0 and col < bw then
+                    local off = col * bpp
+                    local v = bpp == 1 and row[off] or ((row[off] + row[off + 1] + row[off + 2]) / 3)
+                    if v < 235 then dark = dark + 1 end
+                    cnt = cnt + 1
+                end
+            end
+            th_ink[ty] = cnt > 0 and (dark / cnt) or 1
+        end
+    end
+
+    local ink_buf = ffi.new("float[?]", ph)
+    local step_src = (ph / th_avail)
+    for y = 0, ph - 1 do
+        local ty = math.floor((y + 0.5) / step_src)
+        if ty < 0 then ty = 0 elseif ty >= th_avail then ty = th_avail - 1 end
+        ink_buf[y] = th_ink[ty]
+    end
+    return ink_buf
+end
+
+function ComicAssistant:webtoonViewHeight()
+    local view = self.ui.view
+    local h = view.dimen and view.dimen.h or Screen:getHeight()
+    if view.footer_visible and view.footer and view.footer.getHeight
+       and not (view.footer.settings and view.footer.settings.reclaim_height) then
+        h = h - view.footer:getHeight()
+    end
+    return h
+end
+
+-- 按需计算某页的分屏段：非长条/切不出多段返回 false（缓存负结果，避免每次重绘重算）
+function ComicAssistant:ensureWebtoonPagePlan(pageno)
+    self._wt_pages = self._wt_pages or {}
+    local cached = self._wt_pages[pageno]
+    if cached ~= nil then return cached or nil end
+    local doc = self.ui.view and self.ui.view.document
+    if not doc or pageno < 1 then self._wt_pages[pageno] = false return nil end
+    local ok, sz = pcall(doc.getPageDimensions, doc, pageno, 1, 0)
+    if not ok or not sz or sz.w <= 0 or sz.h <= 0 or (sz.h / sz.w) < WEBTOON_MIN_ASPECT then
+        self._wt_pages[pageno] = false
+        return nil
+    end
+    local ink = self:extractPageInk(pageno, sz.w, sz.h)
+    if not ink then self._wt_pages[pageno] = false return nil end
+    local vw = (self.ui.view.dimen and self.ui.view.dimen.w) or Screen:getWidth()
+    local full_h = sz.w * self:webtoonViewHeight() / math.max(1, vw)
+    local pages = webtoonPlanPages(ink, sz.h, full_h)
+    if not pages or #pages < 2 then
+        self._wt_pages[pageno] = false
+        return nil
+    end
+    local segs = {}
+    for _, p in ipairs(pages) do segs[#segs + 1] = { y0 = p[1], y1 = p[2] } end
+    self._wt_pages[pageno] = { segs = segs, ph = sz.h, pw = sz.w }
+    return self._wt_pages[pageno]
+end
+
+function ComicAssistant:webtoonActive()
+    return masterEnabled() and settingEnabled(SETTING_WEBTOON) and self._wt_on == true
+        and self.ui.paging and self.ui.view and self.ui.view.document
+        and not self.ui.view.page_scroll
+end
+
+function ComicAssistant:scheduleWebtoonInit()
+    local function run()
+        local ok, err = pcall(function() self:tryAutoWebtoon() end)
+        if not ok then logger.warn("comicassistant webtoon init failed:", err) end
+    end
+    if UIManager.nextTick then UIManager:nextTick(run) else run() end
+end
+
+function ComicAssistant:tryAutoWebtoon()
+    if self._wt_on and settingEnabled(SETTING_WEBTOON) and masterEnabled() then return true end
+    if not masterEnabled() or not settingEnabled(SETTING_WEBTOON) then return false end
+    local doc = self.ui.view and self.ui.view.document
+    if not (self.ui.paging and self.ui.zooming and doc) or not doc.getPageDimensions then return false end
+    local n = spreadPageCount(self)
+    if n <= 0 then return false end
+    local cur = (self.ui.view.state and self.ui.view.state.page) or 1
+    local cands = { cur }
+    if n >= 5 then cands[#cands + 1] = math.max(1, math.floor(n / 2)) end
+    local next_p = doc.getNextPage and doc:getNextPage(cur)
+    if next_p and next_p > 0 and next_p ~= cur then cands[#cands + 1] = next_p end
+    local found = false
+    for _, p in ipairs(cands) do
+        if p >= 1 and p <= n and self:ensureWebtoonPagePlan(p) then found = true break end
+    end
+    if not found then return false end
+    self._wt_on = true
+    self._wt_cur_page, self._wt_seg_idx, self._wt_pending_seg = nil, 1, nil
+    local ds = self.ui and self.ui.doc_settings
+    if ds then ds:saveSetting("comicassistant_wt_book", true) end
+    self._wt_cur_page, self._wt_seg_idx, self._wt_pending_seg = nil, 1, nil
+    logger.info("comicassistant: webtoon auto split enabled")
+    pcall(function()
+        local InfoMessage = require("ui/widget/infomessage")
+        UIManager:show(InfoMessage:new{
+            text = L("检测到长条漫，已自动开启白缝分屏（菜单「漫画助手」可关闭）",
+                "Long-strip comic detected: white-gap auto split enabled (toggle in Comic Assistant menu)"),
+            timeout = 3,
+        })
+    end)
+    UIManager:setDirty(self.ui.view.dialog or "all", "full")
+    return true
+end
+
+local function syncWebtoonPage(plugin, pageno)
+    if plugin._wt_cur_page ~= pageno then
+        plugin._wt_cur_page = pageno
+        plugin._wt_seg_idx = plugin._wt_pending_seg or 1
+        plugin._wt_pending_seg = nil
+    end
+end
+
+local function blitOrInvert(doc, bb, px, py, rect, pageno, zoom, rotation, gamma, saturation)
+    local draw = (bb.getInverse and bb:getInverse() == 1 and doc.drawPageInverted) or doc.drawPage
+    draw(doc, bb, px, py, rect, pageno, zoom, rotation, gamma, saturation)
+end
+
+-- 不切割图像，只按分段设置原生视图定位参数（zoom / visible_area / page_area / offset），
+-- 交由原生 ReaderView:drawSinglePage 绘制。分段高度超过实际显示高度时（120% 以内及更高分段）
+-- 缩小 zoom 使整段恰好落入一屏；不足一屏则等比适应宽度并垂直居中。
+function ComicAssistant:locateWebtoonView(view)
+    local doc, st = view.document, view.state
+    local pageno = st.page or 1
+    local full_w = view.dimen.w
+    local full_h = view.dimen.h
+    local avail_h = self:webtoonViewHeight()
+    local rotation = st.rotation or 0
+    local info = rotation == 0 and self:ensureWebtoonPagePlan(pageno) or nil
+    syncWebtoonPage(self, pageno)
+
+    local pw, ph, y0_src, seg_h_src
+    if info then
+        local segs = info.segs
+        local idx = math.max(1, math.min(#segs, self._wt_seg_idx or 1))
+        self._wt_seg_idx = idx
+        local seg = segs[idx]
+        pw, ph, y0_src, seg_h_src = info.pw, info.ph, seg.y0, (seg.y1 - seg.y0)
+    else
+        local sz = doc:getPageDimensions(pageno, 1, rotation)
+        if not sz or sz.w <= 0 or sz.h <= 0 then return end
+        pw, ph, y0_src, seg_h_src = sz.w, sz.h, 0, sz.h
+    end
+
+    local zoom = math.min(full_w / pw, avail_h / seg_h_src)
+    local w, h = math.floor(pw * zoom + 0.5), math.floor(seg_h_src * zoom + 0.5)
+    local y = math.max(0, math.floor(y0_src * zoom + 0.5))
+    st.zoom = zoom
+    if not view.page_area then view.page_area = Geom:new{} end
+    view.page_area.x, view.page_area.y = 0, 0
+    view.page_area.w, view.page_area.h = w, math.floor(ph * zoom + 0.5)
+    view.visible_area.x, view.visible_area.y = 0, y
+    view.visible_area.w, view.visible_area.h = w, h
+    if not st.offset then st.offset = { x = 0, y = 0 } end
+    st.offset.x = math.floor((full_w - w) / 2)
+    st.offset.y = math.floor((full_h - h) / 2)
+    self._wt_locate_info = info and { w = w, h = h, y = y, zoom = zoom, pageno = pageno } or nil
+end
+
+-- 自管分段小位图 LRU：绕开 DocCache 整页策略（13184px 长页在 DocCache 会渲成 24MB 整页并频繁驱逐）。
+local WT_SEG_CACHE_MAX = 12
+function ComicAssistant:segCachePut(key, entry)
+    self._wt_seg_cache = self._wt_seg_cache or {}
+    self._wt_seg_order = self._wt_seg_order or {}
+    local cache, order = self._wt_seg_cache, self._wt_seg_order
+    if not cache[key] then
+        order[#order + 1] = key
+        if #order > WT_SEG_CACHE_MAX then
+            local old = table.remove(order, 1)
+            local e = cache[old]
+            if e and e.bb then e.bb:free() end
+            cache[old] = nil
+        end
+    end
+    cache[key] = entry
+end
+
+-- 把源页中某段精确渲染进一张 w×h 的小 BB（走底层 page:draw 部分渲染，~0.4s/段），并应用增强。
+function ComicAssistant:renderWebtoonSegBB(pageno, zoom, rx, ry, w, h)
+    local doc = self.ui.view.document
+    local ok, BlitbufferMod = pcall(require, "ffi/blitbuffer")
+    if not BlitbufferMod then return nil end
+    local DrawContext = require("ffi/drawcontext")
+    local bb = BlitbufferMod.new(w, h, BlitbufferMod.TYPE_BB8)
+    local t0 = os.clock()
+    -- 优先走 page:draw 部分渲染（仅当文档未开启 kopt 重排/优化页时，避免 k2pdfopt 上下文路径不兼容）
+    local cfg = doc.configurable or {}
+    local can_partial = doc._document and doc._document.openPage and (cfg.text_wrap or 0) == 0
+        and (cfg.page_opt or 0) == 0 and (cfg.auto_straighten or 0) == 0 and (cfg.white_threshold == nil or cfg.white_threshold == 255)
+    if can_partial then
+        local page = doc._document:openPage(pageno)
+        if page then
+            local dc = DrawContext.new(0, zoom, 0, 0, doc.configurable.gamma or 1, (cfg.background_cleanup or 0) ~= 0, 1)
+            page:draw(dc, bb, rx, ry)
+            page:close()
+            -- 夜间模式文档反色
+            if bb.getInverse and doc.configurable.nightmode_document == 1 and Screen.night_mode then
+                bb:invertRect(0, 0, w, h)
+            end
+        else
+            can_partial = false
+        end
+    end
+    if not can_partial then
+        -- 回落原生整页渲染（DocCache 路径），按 rect 截取
+        local rect = Geom:new{ x = rx, y = ry, w = w, h = h }
+        doc:drawPage(bb, 0, 0, rect, pageno, zoom, 0, 1.0, 1.0)
+    end
+    local cost_ms = (os.clock() - t0) * 1000
+    -- 对这张独立小位图跑增强（不污染 DocCache）
+    local ag = self:autoGrayEnabled() and self:autoGrayStrength() or 0
+    local sh = self:sharpenEnabled() and self:sharpenStrength() or 0
+    if self.native and (ag > 0 or sh > 0) then
+        self.native.ca_enhance(ffi.cast(UINT8P, bb.data), tonumber(bb.stride), 0, 0, w, h, ag, 0, sh)
+    end
+    self._wt_last_render_ms = math.floor(cost_ms + 0.5)
+    return bb
+end
+
+function ComicAssistant:drawWebtoonSegCached(view, bb, x, y)
+    local info = self._wt_locate_info
+    if not info or not bb or not bb.blitFrom then return false end
+    local doc = view.document
+    local cfg = doc.configurable or {}
+    if (cfg.text_wrap or 0) ~= 0 then return false end -- 重排文档回落原生
+    local w, h = view.visible_area.w, view.visible_area.h
+    local key = table.concat({ doc.file, info.pageno, string.format("%.5f", info.zoom), info.y, w, h,
+        self:enhanceSig(Screen.night_mode and 1 or 0) }, "|")
+    local cached = self._wt_seg_cache and self._wt_seg_cache[key]
+    local sb = cached and cached.bb or self:renderWebtoonSegBB(info.pageno, info.zoom, 0, info.y, w, h)
+    if not sb then return false end
+    if not cached then self:segCachePut(key, { bb = sb }) end
+
+    -- 清整屏背景为白，把段 BB 画在居中位置（width < full_w 时左右留白也为纯白）
+    local BBWhite = require("ffi/blitbuffer").COLOR_WHITE
+    if bb.paintRect then bb:paintRect(x, y, view.dimen.w, view.dimen.h, BBWhite) end
+    local full_h = self:webtoonViewHeight()
+    local py = y + math.max(0, math.floor((full_h - h) / 2))
+    local px = x + math.floor((view.dimen.w - w) / 2)
+    -- 抖动：缓存 BB 保持原始像素（开关切换立即生效），贴屏时按软/硬抖动分别处理
+    local sw_dither = (doc.sw_dithering == true)
+    local hw_dither = (doc.hw_dithering == true)
+    if view.dialog then view.dialog.dithered = hw_dither end
+    if bb.getInverse and bb:getInverse() == 1 then
+        if bb.invertblitFrom then bb:invertblitFrom(sb, px, py, 0, 0, w, h) else bb:blitFrom(sb, px, py, 0, 0, w, h) end
+    elseif sw_dither and bb.ditherblitFrom then
+        bb:ditherblitFrom(sb, px, py, 0, 0, w, h)
+    else
+        bb:blitFrom(sb, px, py, 0, 0, w, h)
+    end
+    self._wt_need_dither_refresh = hw_dither
+    return true
+end
+
+-- 翻页/绘制后空闲预取：仅预计算前后 2 页的分段方案（NEON 加速后开销小），
+-- 不同步预渲染整页（单次 400ms+ 的 MuPDF 光栅化会阻塞用户连续翻页）。
+function ComicAssistant:scheduleWebtoonPrefetch()
+    if not UIManager.scheduleIn then return end
+    if self._wt_prefetch_task and UIManager.unschedule then
+        UIManager:unschedule(self._wt_prefetch_task)
+    end
+    local task
+    task = function()
+        if self._wt_prefetch_task == task then self._wt_prefetch_task = nil end
+        if not self:webtoonActive() or self._spread_on then return end
+        local ok, err = pcall(function()
+            local doc = self.ui.view.document
+            local cfg = doc.configurable or {}
+            if (cfg.text_wrap or 0) ~= 0 then return end
+            local cur = (self.ui.view.state and self.ui.view.state.page) or 1
+            local n = spreadPageCount(self)
+            if n <= 0 then n = cur end
+            local pno, seg_idx = cur, (self._wt_seg_idx or 1) + 1
+            local info = self:ensureWebtoonPagePlan(pno)
+            if not info or seg_idx > #info.segs then
+                pno = cur + 1
+                seg_idx = 1
+                if pno > n then return end
+                info = self:ensureWebtoonPagePlan(pno)
+            end
+            local seg = info and info.segs and info.segs[seg_idx]
+            if not seg then return end
+            local full_w = self.ui.view.dimen.w
+            local avail_h = self:webtoonViewHeight()
+            local z = math.min(full_w / info.pw, avail_h / (seg.y1 - seg.y0))
+            local w = math.floor(info.pw * z + 0.5)
+            local h = math.floor((seg.y1 - seg.y0) * z + 0.5)
+            local ry = math.max(0, math.floor(seg.y0 * z + 0.5))
+            local key = table.concat({ doc.file, pno, string.format("%.5f", z), ry, w, h,
+                self:enhanceSig(Screen.night_mode and 1 or 0) }, "|")
+            self._wt_seg_cache = self._wt_seg_cache or {}
+            if not self._wt_seg_cache[key] then
+                local sb = self:renderWebtoonSegBB(pno, z, 0, ry, w, h)
+                if sb then self:segCachePut(key, { bb = sb }) end
+            end
+        end)
+        if not ok then logger.warn("comicassistant webtoon prefetch:", err) end
+    end
+    self._wt_prefetch_task = task
+    UIManager:scheduleIn(0.45, task)
+end
+
+-- 分屏翻页刷新请求：当「极速翻页」(fastpage) 开启时使用 FAST 波形（与 fastpage 一致）；
+-- 分屏内翻段不走 PageUpdate 所以原 fastpage 钩子不触发，这里直接补上。
+function ComicAssistant:requestWebtoonDirty(force_fast)
+    local dialog = (self.ui.view and self.ui.view.dialog) or "all"
+    local fast = force_fast
+    if fast == nil then
+        fast = (G_reader_settings.readSetting(G_reader_settings, "fastpage_enabled") == true) or (G_reader_settings.readSetting(G_reader_settings, "fastpage_global") == true)
+        if fast and not (Screen.refreshFast) then fast = false end
+    end
+    local mode = fast and "fast" or "partial"
+    local dither = self._wt_need_dither_refresh or (self.ui.view and self.ui.view.document and self.ui.view.document.hw_dithering == true) or nil
+    UIManager:setDirty(dialog, mode, nil, dither)
+end
+
+function ComicAssistant:webtoonTurn(p, diff, no_page_turn)
+    local t_turn0 = os.clock()
+    local doc = self.ui.view.document
+    self._wt_fast_turn_pending = ((G_reader_settings.readSetting(G_reader_settings, "fastpage_enabled") == true) or (G_reader_settings.readSetting(G_reader_settings, "fastpage_global") == true)) and Screen.refreshFast ~= nil
+    local cur = p.current_page or (self.ui.view.state and self.ui.view.state.page) or 1
+    syncWebtoonPage(self, cur)
+    local n = spreadPageCount(self)
+    if n <= 0 then n = cur end
+    local info = self:ensureWebtoonPagePlan(cur)
+    local k = info and #info.segs or 1
+    local idx = self._wt_seg_idx or 1
+
+    if diff < 0 then
+        if idx > 1 then
+            self._wt_seg_idx = idx - 1
+        elseif no_page_turn then
+            return true
+        else
+            local prev_p = doc.getPrevPage and doc:getPrevPage(cur) or (cur - 1)
+            if not prev_p or prev_p < 1 then return false end
+            local prev_info = self:ensureWebtoonPagePlan(prev_p)
+            self._wt_cur_page = prev_p
+            self._wt_pending_seg = nil
+            self._wt_seg_idx = prev_info and #prev_info.segs or 1
+            p:setPagePosition(prev_p, 0)
+            if prev_p ~= cur then p:_gotoPage(prev_p) else UIManager:setDirty(self.ui.view.dialog or "all", "partial") end
+            return true
+        end
+    else
+        if idx < k then
+            self._wt_seg_idx = idx + 1
+        elseif no_page_turn then
+            return true
+        else
+            local next_p = doc.getNextPage and doc:getNextPage(cur) or (cur + 1)
+            if not next_p or next_p <= 0 or next_p > n then
+                -- 已到全书最后一页最后一段：发出与原生一致的 EndOfBook 事件以显示末尾提示
+                self.ui:handleEvent(Event:new("EndOfBook"))
+                return true
+            end
+            self._wt_cur_page = next_p
+            self._wt_pending_seg = nil
+            self._wt_seg_idx = 1
+            p:setPagePosition(next_p, 0)
+            p:_gotoPage(next_p)
+            return true
+        end
+    end
+
+    -- 同页内切换分段：直接局部刷新，不走 PageUpdate 避免 recalculate 抖动
+    local seg = info and info.segs[self._wt_seg_idx]
+    if seg and info.ph > 0 then
+        p:setPagePosition(cur, seg.y0 / info.ph)
+    end
+    if self.ui.view.footer and self.ui.view.footer_visible and self.ui.view.footer.onUpdateFooter then
+        self.ui.view.footer:onUpdateFooter(true)
+    end
+    self:requestWebtoonDirty()
+    self:scheduleWebtoonPrefetch()
+    local dt_ms = math.floor((os.clock() - t_turn0) * 1000 + 0.5)
+    if dt_ms > 300 then
+        logger.warn(string.format("comicassistant: slow webtoon turn logic %.0fms (p=%d seg=%d)", dt_ms, cur, self._wt_seg_idx))
+    end
+    return true
 end
 
 -- 横屏且拖动开关开启时，降低 GestureDetector 的 pan 触发阈值，允许小幅拖动。
@@ -917,13 +1644,13 @@ end
 
 -- 横屏手势分工：左右滑=翻页（放行原生），上下滑=拖动视图（本插件接管）。
 local function isVerticalSwipe(dx, dy)
-    return math.abs(dy) > math.abs(dx)
+    -- 允许斜向微调（约 ±24° 内都算纵向移动视图）；只有明显横向翻页（|dx| 比 |dy| 大 2 倍以上）才放行原生翻页
+    return math.abs(dy) >= 0.45 * math.abs(dx) and math.abs(dy) > math.abs(dx) * 0.5
 end
 
 function ComicAssistant:onDragPan(ges)
     if self:tryBottomPullFullRefresh(ges) then return true end
-    if self:skipSystemGestureZone(ges, "onDragPan") then
-        self._drag_dx, self._drag_dy = nil, nil
+    if self:skipSystemGestureZone(ges, "onDragPan") and self._drag_dy == nil then
         return false
     end
     -- 统一用起终点位移：KOReader 横屏已把 start_pos/pos/relative 旋转到屏幕坐标，
@@ -1000,11 +1727,20 @@ function ComicAssistant:onDragSwipe(ges)
     if self:onSwipeFullRefresh(ges) then return true end
     self._bottom_pull_fr_done = nil
     self:_diag("onDragSwipe called")
-    if not self:dragPanActive() then return false end
+    if not self:dragPanActive() then
+        self._drag_dx, self._drag_dy = nil, nil
+        return false
+    end
+    -- 若前面 pan 已经积累了位移（松手被判成 swipe 而非 pan_release），优先把这段位移落地，绝不丢弃。
+    local pending_dy = self._drag_dy
+    if pending_dy and math.abs(pending_dy) >= 15 then
+        self:commitDragMove(ges)
+        return true
+    end
+    self._drag_dx, self._drag_dy = nil, nil
     if self:skipSystemGestureZone(ges, "onDragSwipe") then return false end
     -- 方向分流：左右滑=翻页，放行原生；上下滑=拖动视图
     local sdx, sdy = gesDelta(ges)
-    self._drag_dx, self._drag_dy = nil, nil
     if not isVerticalSwipe(sdx, sdy) then
         self:_diag("onDragSwipe: horizontal → page turn")
         return false -- 放行原生翻页
@@ -1164,8 +1900,57 @@ end
 
 -- 开书时若已是横屏，读设置里的旋转是直接方法调用不广播 SetRotationMode，
 -- 插件收不到；故在 ReaderReady 时补一次横屏自适应。
+-- 在 ReadSettings 之前介入：若当前文档是长条漫，直接把开书缩放/滚动参数改为分页 + pagewidth。
+-- 这样避免首屏按 sidecar 里遗留的连续滚动(page_scroll=1)与行模式(rows)初始化（后者每次 getZoom 扫原图 bbox 耗时 5~6 秒）。
+function ComicAssistant:onDocSettingsLoad(config, document)
+    if not masterEnabled() or not settingEnabled(SETTING_WEBTOON) or not config or not document then return end
+    if not (self.ui.paging and document.getPageDimensions) or (config:readSetting("kopt_text_wrap") or 0) == 1 then return end
+    local n = document:getPageCount() or (document.info and document.info.number_of_pages) or 0
+    if n <= 0 then return end
+    -- 按书独立记忆（存本书 .sdr 的 comicassistant_wt_book），绝不读全局键跨书传染
+    local remembered = config:readSetting("comicassistant_wt_book")
+    local is_wt = remembered == true
+    if remembered == nil then
+        local last_p = tonumber(config:readSetting("last_page")) or 1
+        local probes = { last_p, 1, math.max(1, math.floor(n / 2)) }
+        for _, p in ipairs(probes) do
+            if p >= 1 and p <= n then
+                local ok, sz = pcall(document.getPageDimensions, document, p, 1, 0)
+                if ok and sz and sz.w > 0 and (sz.h / sz.w) >= WEBTOON_MIN_ASPECT then
+                    is_wt = true
+                    break
+                end
+            end
+        end
+        config:saveSetting("comicassistant_wt_book", is_wt)
+    end
+    if not is_wt then return end
+    self._wt_on = true
+    self._wt_pages = nil
+    self._wt_cur_page, self._wt_seg_idx, self._wt_pending_seg = nil, 1, nil
+    config:saveSetting("kopt_page_scroll", 0)
+    local z = self.ui.zooming
+    local genus, type_ = z and z.mode_to_combo and z:mode_to_combo("pagewidth") or 3, 1
+    config:saveSetting("zoom_mode", "pagewidth")
+    config:saveSetting("kopt_zoom_mode_genus", genus or 3)
+    config:saveSetting("kopt_zoom_mode_type", type_ or 1)
+    config:saveSetting("normal_zoom_mode", "pagewidth")
+    if self.ui.view then self.ui.view.hinting = false end
+    self._preconfigured_webtoon = true
+    logger.info("comicassistant: preconfigured webtoon paged/pagewidth before ReadSettings")
+end
+
 function ComicAssistant:onReaderReady()
     self:applyPanThreshold()
+    if masterEnabled() and settingEnabled(SETTING_WEBTOON) then
+        if self._wt_on and self.ui.view then
+            self.ui.view.page_scroll = false
+            self:syncWebtoonHinting(true)
+            UIManager:setDirty(self.ui.view.dialog or "all", "partial")
+        else
+            self:scheduleWebtoonInit()
+        end
+    end
     -- 拼页模式由 drawSpreadPages 自己算 zoom，跳过横屏缩放恢复
     if self._spread_on then return end
     if isLandscape() and self.ui.paging and self.ui.zooming and self.ui.view
@@ -1210,7 +1995,7 @@ function ComicAssistant:initNative()
 end
 
 function ComicAssistant:autoGrayEnabled()
-    return G_reader_settings:readSetting(SETTING_AUTO_GRAY) == true
+    return settingEnabled(SETTING_AUTO_GRAY)
 end
 
 function ComicAssistant:autoGrayStrength()
@@ -1310,7 +2095,7 @@ function ComicAssistant:applyAutoGrayRect(bb, x, y, w, h)
 end
 
 function ComicAssistant:sharpenEnabled()
-    return G_reader_settings:readSetting(SETTING_SHARPEN) == true
+    return settingEnabled(SETTING_SHARPEN)
 end
 
 function ComicAssistant:sharpenLevel()
@@ -1403,7 +2188,7 @@ function ComicAssistant:showAutoGrayStrengthDialog()
     local cur = self:autoGrayStrength()
     UIManager:show(SpinWidget:new{
         title_text = L("实时自动灰度强度", "Auto grayscale strength"),
-        info_text = L("100% 为完整黑场校正效果；数值越小越接近原图。", "100% applies full black-level correction; lower values stay closer to the original image."),
+        info_text = L("100% 为完整黑场校正效果；数值越小越接近原图；数值设置较大可能会加剧残影。", "100% applies full black-level correction; lower values stay closer to the original image. Larger values may increase ghosting."),
         value = cur,
         value_min = 0, value_max = 100, value_step = 5, value_hold_step = 10,
         default_value = DEFAULT_AUTO_GRAY_STRENGTH,
@@ -1425,8 +2210,8 @@ function ComicAssistant:showSharpenLevelDialog()
     local cur = self:sharpenLevel()
     UIManager:show(SpinWidget:new{
         title_text = L("实时锐化强度", "Sharpening strength"),
-        info_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。",
-            "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 200-350% usually works well on e-ink."),
+        info_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 150-250% 通常较合适。",
+            "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 150-250% usually works well on e-ink."),
         value_index = cur,
         value_table = SHARPEN_LEVELS,
         default_value = DEFAULT_SHARPEN_LEVEL,
@@ -1451,8 +2236,8 @@ function ComicAssistant:showAbout()
         show_icon = false,
         text = string.format("%s v%s\n\n%s\n\nhttps://github.com/eznas/comicassistant.koplugin",
             L("漫画助手", "Comic Assistant"), meta.version,
-            L("漫画阅读辅助插件，纯运行时实现，不修改系统文件。",
-              "A comic reading assistant. Runs at runtime; modifies no system files.")),
+            L("漫画阅读辅助插件：支持画质增强（自动灰度/锐化）、手势跨页拼接、长条漫自动分屏、屏幕旋转与横屏缩放拖动，纯运行时实现，不修改系统文件。",
+              "Comic reading assistant: image enhancement (auto grayscale/sharpening), gesture spread stitching, webtoon auto-split, screen rotation and landscape zoom/pan. Runs at runtime; modifies no system files.")),
     })
 end
 
@@ -1488,7 +2273,7 @@ function ComicAssistant:addToMainMenu(menu_items)
                 text_func = function()
                     return string.format(L("实时自动灰度强度：%d%%", "Auto grayscale strength: %d%%"), self:autoGrayStrength())
                 end,
-                help_text = L("100% 为完整黑场校正效果；数值越小越接近原图。", "100% applies full black-level correction; lower values stay closer to the original image."),
+                help_text = L("100% 为完整黑场校正效果；数值越小越接近原图；数值设置较大可能会加剧残影。", "100% applies full black-level correction; lower values stay closer to the original image. Larger values may increase ghosting."),
                 keep_menu_open = true,
                 callback = function() self:showAutoGrayStrengthDialog() end,
             },
@@ -1503,10 +2288,26 @@ function ComicAssistant:addToMainMenu(menu_items)
                 text_func = function()
                     return string.format(L("实时锐化强度：%d%%（%d/10 挡）", "Sharpening strength: %d%% (%d/10 levels)"), self:sharpenStrength(), self:sharpenLevel())
                 end,
-                help_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 200-350% 通常较合适。",
-                    "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 200-350% usually works well on e-ink."),
+                help_text = L("10 挡：50% ~ 500%，每挡 +50%；100% ≈ 1.56 倍，500% ≈ 7.8 倍。墨水屏上 150-250% 通常较合适。",
+                    "10 levels: 50% to 500%, +50% per level; 100% ≈ 1.56x, 500% ≈ 7.8x. 150-250% usually works well on e-ink."),
                 keep_menu_open = true,
                 callback = function() self:showSharpenLevelDialog() end,
+            },
+            {
+                text = L("长条漫自动检测分屏", "Webtoon long-strip auto split"),
+                help_text = L("打开长条漫（超高竖图、韩漫条漫）时自动检测，按白缝与墨量动态规划切成整屏页，翻页依次显示各段（算法与 zip2cbz 长条漫裁剪一致）。关闭后恢复原生整页显示。",
+                    "Automatically detects long-strip (webtoon) pages and splits them into screen-sized segments at white gaps using dynamic programming (same algorithm as zip2cbz). Pages turn segment by segment. Turn off to restore normal page display."),
+                checked_func = function() return settingEnabled(SETTING_WEBTOON) end,
+                callback = function() self:toggleSetting(SETTING_WEBTOON) end,
+            },
+            {
+                text = L("对当前文档重新检测分屏", "Re-detect long-strip for current doc"),
+                keep_menu_open = false,
+                callback = function()
+                    self._wt_pages = {}
+                    self._wt_on = false
+                    self:tryAutoWebtoon()
+                end,
             },
             {
                 text = L("右侧上/下拉：旋转屏幕", "Right-edge swipe up/down: rotate screen"),
@@ -1574,7 +2375,7 @@ function ComicAssistant:addToMainMenu(menu_items)
             },
         },
     }
-    menu_items.comicassistant.sub_item_table.max_per_page = 12 -- 让 11 项在一页内全部显示，不分页
+    menu_items.comicassistant.sub_item_table.max_per_page = 14 -- 让 13 项在一页内全部显示，不分页
 end
 
 function ComicAssistant:toggleSetting(key)
@@ -1587,10 +2388,33 @@ function ComicAssistant:toggleSetting(key)
         enabled = settingEnabled(key)
     end
     G_reader_settings:saveSetting(key, not enabled)
+    local ds = self.ui and self.ui.doc_settings
+    if key == SETTING_WEBTOON then
+        self._wt_pages = {}
+        self._wt_cur_page, self._wt_seg_idx, self._wt_pending_seg = nil, 1, nil
+        if not enabled then
+            self._wt_on = false
+            self:syncWebtoonHinting(false)
+            if ds then ds:saveSetting("comicassistant_wt_book", false) end
+        else
+            if not self:tryAutoWebtoon() and ds then
+                ds:saveSetting("comicassistant_wt_book", false)
+            end
+        end
+        UIManager:setDirty(self.ui.view and self.ui.view.dialog or "all", "partial")
+    end
+    if key == SETTING_MASTER then
+        if not masterEnabled() then
+            self._wt_on = false
+            self:syncWebtoonHinting(false)
+        elseif settingEnabled(SETTING_WEBTOON) and not self._wt_on then
+            self:scheduleWebtoonInit()
+        end
+    end
     if key == SETTING_DRAG_PAN or key == SETTING_MASTER then
         self:applyPanThreshold()
     end
-    if key == SETTING_MASTER or DEFAULT_OFF_SETTINGS[key] then
+    if key == SETTING_MASTER or key == SETTING_AUTO_GRAY or key == SETTING_SHARPEN then
         self:refreshMainMenu()
         self:requestEnhanceRefresh()
     end

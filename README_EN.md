@@ -4,9 +4,11 @@ A KOReader plugin for reading comics and manga. Runs entirely at runtime, modifi
 
 ## Features
 
-- **Real-time auto grayscale (black-level correction)**: computes the black point per page using the KCC autolevel algorithm (max of the dark-tone mode and the 8th percentile) to turn washed-out ink into pure black, with adjustable strength.
-- **Real-time sharpening (line enhancement)**: 3x3 cross unsharp mask with 10 levels from 50% to 500% (default 200%), accelerated by a C/NEON native library with automatic fallback to pure Lua.
+- **Webtoon long-strip auto split**: automatically detects tall webtoon pages and splits them into screen-sized segments at white gaps using dynamic programming over row ink (same algorithm as zip2cbz). The original file is never modified; remembers the decision per book, supports re-detection, end-of-book notification, next-segment prefetch and NEON-accelerated ink scanning.
+- **Real-time auto grayscale (black-level correction)**: computes the black point per page using the KCC autolevel algorithm (max of the dark-tone mode and the 8th percentile) to turn washed-out ink into pure black. Enabled by default at 60% strength (100% applies full black-level correction; larger values may increase ghosting).
+- **Real-time sharpening (line enhancement)**: 3x3 cross unsharp mask with 10 levels from 50% to 500%, enabled by default at 200%, accelerated by a C/NEON native library with automatic fallback to pure Lua. 150-250% usually works well on e-ink.
 - **Enhanced page cache**: pages with auto grayscale/sharpening applied are cached as tiles in KOReader's DocCache, so revisiting a page requires no recomputation.
+- **Fast page turn & dithering support**: segment turns respect the fastpage waveform and software/hardware dithering settings.
 - **Right-edge swipe to rotate**: pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise.
 - **Landscape pinch zoom**: remembers the landscape zoom level and restores the system setting when returning to portrait.
 - **Landscape single-finger drag**: vertical drag pans the view with no redraw during the drag and a single refresh on release.

@@ -7,6 +7,53 @@
 #include <string.h>
 #include <arm_neon.h>
 
+static inline int sum16_u16(uint16x8_t v)
+{
+    uint32x4_t s32 = vpaddlq_u16(v);
+    uint64x2_t s64 = vpaddlq_u32(s32);
+    return (int)(vgetq_lane_u64(s64, 0) + vgetq_lane_u64(s64, 1));
+}
+
+/* Batch row-ink: 22 samples (cols 5..26 of 32), count dark (<235). Replaces per-pixel Lua FFI loop. */
+void ca_row_ink_neon(const uint8_t *data, int stride, int bw, int bh,
+                     int ex, int ey, int x0, int w, int y_start, int y_end,
+                     int bpp, float *ink)
+{
+    if (!data || !ink || bw <= 0 || bh <= 0 || y_end <= y_start) return;
+    int offsets[22];
+    for (int c = 0; c < 22; c++) {
+        int col = x0 + ((5 + c) * w + 16) / 32; /* matches floor(x + c*w/32 + 0.5) */
+        offsets[c] = (col - ex) * bpp;
+    }
+    const uint8x16_t vthr = vdupq_n_u8(235);
+    const uint8x16_t vone = vdupq_n_u8(1);
+    for (int y = y_start; y < y_end; y++) {
+        int br = y - ey;
+        if (br < 0 || br >= bh) { ink[y - y_start] = 1.0f; continue; }
+        const uint8_t *row = data + (size_t)stride * br;
+        uint8_t buf[32];
+        int valid = 0;
+        for (int c = 0; c < 22; c++) {
+            int off = offsets[c];
+            if (off >= 0 && off < bw * bpp) {
+                buf[c] = (bpp == 1) ? row[off]
+                       : (uint8_t)(((int)row[off] + row[off + 1] + row[off + 2]) / 3);
+                valid++;
+            } else {
+                buf[c] = 255;
+            }
+        }
+        for (int k = 22; k < 32; k++) buf[k] = 255;
+        if (valid == 0) { ink[y - y_start] = 1.0f; continue; }
+        uint8x16_t m0 = vandq_u8(vcltq_u8(vld1q_u8(buf), vthr), vone);
+        uint8x16_t m1 = vandq_u8(vcltq_u8(vld1q_u8(buf + 16), vthr), vone);
+        uint16x8_t s16 = vaddq_u16(vaddl_u8(vget_low_u8(m0), vget_high_u8(m0)),
+                                   vaddl_u8(vget_low_u8(m1), vget_high_u8(m1)));
+        int dark = sum16_u16(s16);
+        ink[y - y_start] = (float)dark / 22.0f;
+    }
+}
+
 /* Unsharp kernel:
  * out[c] = cur[c] + ((4*cur[c] - cur[c-1] - cur[c+1] - prev[c] - dn[c]) * strength + 128) >> 8
  * <=200%: Q15 fast path (VQRDMULH(diff, strength*128) == diff*strength/256).
