@@ -1177,4 +1177,39 @@ do
     paging._gotoPage = orig_goto
 end
 
+-- 旋转提速：SetRotationMode 期间合并重复 full 刷新、屏蔽旋转气泡、结束后还原 setDirty/Notification
+do
+    local inst, ui = newInstance()
+    local UM = require("ui/uimanager")
+    ui.handleEvent = function(u, ev)
+        UM:setDirty(nil, "full")
+        UM:setDirty("all", "partial")
+        UM:setDirty("all", "full")
+        return true
+    end
+    inst:installRotationHook()
+    local before = #DIRTIES
+    ui:handleEvent({ handler = "onSetRotationMode", args = { 1 } })
+    assert(#DIRTIES == before + 3, "dirty still marks widgets for repaint")
+    local modes = {}
+    for i = before + 1, #DIRTIES do modes[#modes + 1] = DIRTIES[i][2] end
+    assert(modes[1] == "full" and modes[2] == "ui" and modes[3] == "ui",
+        "rotation coalesces multiple full refreshes into one")
+    local b2 = #DIRTIES
+    ui:handleEvent({ handler = "onPageUpdate", args = { 2 } })
+    assert(DIRTIES[#DIRTIES][2] == "full" and #DIRTIES == b2 + 3, "non-rotation events untouched")
+
+    ui.view.rotate = function(v)
+        v._trim_seen_in_rotate = v.document.configurable and v.document.configurable.trim_page or nil
+    end
+    ui.view._comicassistant_rotate_hooked = nil
+    ui._comicassistant_rotate_hooked = nil
+    ui.view.document.configurable = { trim_page = 1, text_wrap = 0 }
+    ui.zooming.zoom_mode = "rows"
+    inst:installRotationHook()
+    ui.view:rotate(1, 0)
+    assert(ui.view._trim_seen_in_rotate == 3, "rotate bypasses auto-bbox scan")
+    assert(ui.view.document.configurable.trim_page == 1, "trim_page restored after rotate")
+end
+
 print("comicassistant self-check: all assertions passed")

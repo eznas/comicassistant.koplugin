@@ -226,11 +226,72 @@ function ComicAssistant:init()
     self:installSpreadHook()
     self:installZoomHook()
     self:installPageTurnHook()
+    self:installRotationHook()
     self:installMenuCloseHook()
     self:installRenderPageHook()
     self._wt_on = false -- 分屏开关按书记忆（见 doc_settings），严禁用全局键跨书传染
     if self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
+    end
+end
+
+-- 物理旋转提速：包住同步的 view:rotate（旋转处理在一次事件里同步完成，_repaint 才统一刷屏）。
+-- 1) 旋转窗口内的 setDirty 照常标脏重绘，但刷新模式收敛为最多一次 "full"（其余降级为 "ui" 合并），
+--    避免插件 setZoom/recalculate 的 partial 在 FULL_REFRESH_COUNT=1 下晋升成额外整屏 FLASH；
+-- 2) 旋转气泡（Notification）会额外触发 2 次小区域刷新（弹出 + 2 秒关闭），旋转期间临时屏蔽；
+-- 3) 原生 zoom_mode 非 page* 且开启自动裁白边(trim_page=1)时，recalculate→getUsedBBoxDimensions 会
+--    光栅化原图扫 bbox（长条页实测 5~6s），旋转期间临时按整页模式算，结束恢复原设置。
+function ComicAssistant:installRotationHook()
+    local view = self.ui.view
+    if view and view.rotate and not view._comicassistant_rotate_hooked then
+        view._comicassistant_rotate_hooked = true
+        local orig_rotate = view.rotate
+        view.rotate = function(v, mode, old_mode)
+            local zooming = self.ui and self.ui.zooming
+            local conf = v.document and v.document.configurable
+            local zm = zooming and zooming.zoom_mode
+            if conf and zm and not zm:match("^page") and conf.trim_page == 1 and conf.text_wrap ~= 1 then
+                local old_trim = conf.trim_page
+                conf.trim_page = 3
+                local ok, err = pcall(orig_rotate, v, mode, old_mode)
+                conf.trim_page = old_trim
+                if not ok then error(err) end
+                return
+            end
+            return orig_rotate(v, mode, old_mode)
+        end
+    end
+    local ui = self.ui
+    if not ui or not ui.handleEvent or ui._comicassistant_rotate_hooked then return end
+    ui._comicassistant_rotate_hooked = true
+    local plugin = self
+    local orig_handleEvent = ui.handleEvent
+    ui.handleEvent = function(u, event, ...)
+        if not event or event.handler ~= "onSetRotationMode" then
+            return orig_handleEvent(u, event, ...)
+        end
+        local orig_sd = UIManager.setDirty
+        local full_used = false
+        UIManager.setDirty = function(um, widget, refreshtype, region, dither)
+            if refreshtype == "full" then
+                if full_used then refreshtype = "ui" else full_used = true end
+            elseif refreshtype == "partial" and full_used then
+                refreshtype = "ui"
+            end
+            return orig_sd(um, widget, refreshtype, region, dither)
+        end
+        if not plugin._notification_cls then
+            local ok_n, cls = pcall(require, "ui/widget/notification")
+            plugin._notification_cls = ok_n and cls or false
+        end
+        local Notif = plugin._notification_cls or nil
+        local orig_notify = Notif and Notif.notify
+        if orig_notify then Notif.notify = function() return false end end
+        local ok, ret = pcall(orig_handleEvent, u, event, ...)
+        if orig_notify then Notif.notify = orig_notify end
+        UIManager.setDirty = orig_sd
+        if not ok then error(ret) end
+        return ret
     end
 end
 
@@ -506,6 +567,19 @@ function ComicAssistant:installZoomHook()
             end
             local zoom = math.min(view.dimen.w / pw, plugin:webtoonViewHeight() / seg_h)
             return zoom, view.dimen.w / pw, view.dimen.h / seg_h
+        end
+        -- 插件横屏 manual 缩放不需要裁 bbox（整页坐标拖动），但原生 getZoom 在非 ^page 模式且
+        -- trim_page~=3 时会 getUsedBBoxDimensions→getAutoBBox 光栅化整页扫描，长条/大图可达数秒。
+        if z.zoom_mode == "manual" then
+            local doc = plugin.ui.view and plugin.ui.view.document
+            local conf = doc and doc.configurable
+            if conf and conf.trim_page ~= 3 then
+                local old_trim = conf.trim_page
+                conf.trim_page = 3
+                local ok, a, b, c = pcall(orig_getZoom, z, pageno, ...)
+                conf.trim_page = old_trim
+                if ok then return a, b, c end
+            end
         end
         return orig_getZoom(z, pageno, ...)
     end
