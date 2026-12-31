@@ -9,10 +9,10 @@ A KOReader plugin for reading comics and manga. Runs entirely at runtime, modifi
 - **Real-time sharpening (line enhancement)**: 3x3 cross unsharp mask with 10 levels from 50% to 500%, enabled by default at 200%, accelerated by a C/NEON native library with automatic fallback to pure Lua. 150-250% usually works well on e-ink.
 - **Enhanced page cache**: pages with auto grayscale/sharpening applied are cached as tiles in KOReader's DocCache, so revisiting a page requires no recomputation.
 - **Fast page turn & dithering support**: segment turns respect the fastpage waveform and software/hardware dithering settings.
-- **Right-edge swipe to rotate**: pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise.
+- **Right-edge swipe to rotate**: pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise. A minimum swipe distance prevents accidental rotation, and rotation pre-applies the target zoom with coalesced refreshes for speed.
 - **Landscape pinch zoom**: remembers the landscape zoom level and restores the system setting when returning to portrait.
 - **Landscape single-finger drag**: vertical drag pans the view with no redraw during the drag and a single refresh on release.
-- **Pinch to stitch spreads**: in landscape mode, renders the current page and the previous page, scans pixels to trim page margins, and seamlessly combines them into one spread. Supports reading order (right-to-left for Japanese manga / left-to-right) and advances one spread per page turn.
+- **Pinch to stitch spreads**: pinch rotates to landscape and stitches the current page with the previous page, scanning pixels to trim page margins and seamlessly combining them into one spread. Supports reading order (right-to-left for Japanese manga / left-to-right) and advances one spread per page turn. Edge rotation is disabled in spread mode to avoid misreads; spread turns skip per-page auto-bbox scanning and render each page only once for faster page turns.
 - **Bottom 1/5 pull-down full refresh**: clears e-ink ghosting (works with both fast swipe and slow pan).
 - **Master switch**: "Tools -> Comic Assistant" checkbox in the main menu.
 
