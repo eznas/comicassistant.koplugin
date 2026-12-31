@@ -275,17 +275,39 @@ do
     SAVED.activate_menu = nil
 
     SAVED.comicassistant_rotate_down = nil
-    assert(down.handler({ direction = "north" }) == false, "down zone ignores north")
-    assert(down.handler({ direction = "south" }) == true, "down zone should rotate")
+    assert(down.handler({ direction = "north", pos = { x = 950, y = 1500 }, end_pos = { x = 950, y = 1200 } }) == false, "down zone ignores north")
+    assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == true, "down zone should rotate")
     assert(events[#events].name == "IterateRotation" and events[#events].arg == true, "down = CCW")
 
     SAVED.comicassistant_rotate_up = nil
-    assert(up.handler({ direction = "south" }) == false, "up zone ignores south")
-    assert(up.handler({ direction = "north" }) == true, "up zone should rotate")
+    assert(up.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == false, "up zone ignores south")
+    assert(up.handler({ direction = "north", pos = { x = 950, y = 900 }, end_pos = { x = 950, y = 500 } }) == true, "up zone should rotate")
     assert(events[#events].name == "IterateRotation" and events[#events].arg == false, "up = CW")
 
+    -- 阈值：短距离边缘滑动不得误触发旋转
+    local ev_count = #events
+    assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 600 } }) == false,
+           "short edge swipe must not rotate (too sensitive)")
+    assert(up.handler({ direction = "north", pos = { x = 950, y = 900 }, end_pos = { x = 950, y = 800 } }) == false,
+           "short edge swipe up must not rotate")
+    assert(#events == ev_count, "short swipe must not emit rotation event")
+
+    -- 竖屏拼接模式下禁用旋转手势（允许翻页和捏合/张开恢复）
+    SCREEN_MODE = 0
+    inst._spread_on = true
+    assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == false,
+           "portrait spread mode disables rotate gesture")
+    assert(up.handler({ direction = "north", pos = { x = 950, y = 900 }, end_pos = { x = 950, y = 500 } }) == false,
+           "portrait spread mode disables rotate up gesture")
+    assert(inst:onDragSwipe({ pos = { x = 100, y = 500 }, end_pos = { x = 400, y = 500 } }) == false,
+           "portrait spread mode still allows horizontal page-turn swipe")
+    assert(inst:onSpreadGesture({ ges = "spread" }) == true and inst._spread_on == false,
+           "portrait spread mode can restore via spread gesture")
+    inst._spread_on = nil
+    SCREEN_MODE = 0
+
     SAVED.comicassistant_rotate_down = false
-    assert(down.handler({ direction = "south" }) == false, "disabled rotate must fall through")
+    assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == false, "disabled rotate must fall through")
     SAVED.comicassistant_rotate_down = nil
 end
 

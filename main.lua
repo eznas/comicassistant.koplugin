@@ -162,6 +162,9 @@ local MIN_ZOOM = 0.1
 local MAX_ZOOM = 10
 local ZOOM_STEP = 0.1
 local DEFAULT_PAN_THRESHOLD = 30 -- dp，横屏拖动触发阈值（原生 35dp）
+-- 旋转边缘手势最小垂直位移：原生 swipe 只要 <900ms 内有 1px 位移就触发，太敏感。
+local ROTATE_SWIPE_MIN_RATIO = 0.12 -- 屏高比例
+local ROTATE_SWIPE_MIN_DP = 60 -- 且不小于 60dp
 local DEFAULT_AUTO_GRAY_STRENGTH = 60 -- 百分比，默认 60%，避免过强对比导致残影加重
 -- 锐化 10 挡：50..500%，步长 50（每挡 +50%）
 local SHARPEN_LEVELS = { 50, 100, 150, 200, 250, 300, 350, 400, 450, 500 }
@@ -1473,6 +1476,32 @@ local function inRatioZone(x, y, zone)
        and y >= zone.y * h and y <= (zone.y + zone.h) * h
 end
 
+-- 旋转边缘手势是否满足触发条件：开关开启、非竖屏拼接模式、方向上下、垂直位移达到阈值
+-- （KOReader swipe 判定只看时间 <900ms 和位移非 0，不加阈值时边缘轻微滑动就会误旋转）
+function ComicAssistant:rotateGestureAllowed(ges)
+    if not masterEnabled() or not self:rotateEdgeEnabled() then return false end
+    -- 竖屏拼接模式下禁用横竖屏切换手势，保留翻页与捏合/张开恢复
+    if self._spread_on and not isLandscape() then
+        self:_diag("rotate gesture disabled in portrait spread mode")
+        return false
+    end
+    local dir = ges and ges.direction
+    if dir ~= "south" and dir ~= "north" then return false end
+    local sp = ges.start_pos or ges.pos
+    local ep = ges.end_pos or ges.pos
+    local dpi = Screen.getDPI and Screen:getDPI() or 160
+    local min_dy = math.max((Screen:getHeight() or 0) * ROTATE_SWIPE_MIN_RATIO,
+                            ROTATE_SWIPE_MIN_DP * dpi / 160)
+    if sp and ep and sp.x and ep.x and sp.y and ep.y then
+        local dx, dy = ep.x - sp.x, ep.y - sp.y
+        if math.abs(dy) < min_dy then return false end
+        if math.abs(dy) < math.abs(dx) then return false end
+    elseif ges.distance and ges.distance < min_dy then
+        return false
+    end
+    return true
+end
+
 function ComicAssistant:registerComicTouchZones()
     local right_edge = G_defaults and G_defaults:readSetting("DSWIPE_ZONE_RIGHT_EDGE")
         or { x = 7 / 8, y = 0, w = 1 / 8, h = 1 }
@@ -1537,8 +1566,7 @@ function ComicAssistant:registerComicTouchZones()
             screen_zone = right_edge_zone,
             overrides = swipe_overrides,
             handler = function(ges)
-                if ges.direction ~= "south" or not masterEnabled()
-                   or not self:rotateEdgeEnabled() then
+                if ges.direction ~= "south" or not self:rotateGestureAllowed(ges) then
                     return false
                 end
                 self:rotateScreen(true) -- 逆时针
@@ -1551,8 +1579,7 @@ function ComicAssistant:registerComicTouchZones()
             screen_zone = right_edge_zone,
             overrides = swipe_overrides,
             handler = function(ges)
-                if ges.direction ~= "north" or not masterEnabled()
-                   or not self:rotateEdgeEnabled() then
+                if ges.direction ~= "north" or not self:rotateGestureAllowed(ges) then
                     return false
                 end
                 self:rotateScreen(false) -- 顺时针
