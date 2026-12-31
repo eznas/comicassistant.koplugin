@@ -209,6 +209,20 @@ local function masterEnabled()
     return G_reader_settings:readSetting(SETTING_MASTER) ~= false
 end
 
+
+local spreadPageCount
+
+local function isPaginatedDoc(ui)
+    if not ui then return false end
+    if ui.paging then return true end
+    -- Only pure-image comic documents rendered via CREngine (e.g. AZW3 manga from azw3reader).
+    if ui.rolling and ui.view and ui.view.view_mode == "page" then
+        local doc = ui.view.document
+        return (doc and doc._azw_info and doc._azw_info.is_comic) and true or false
+    end
+    return false
+end
+
 local function isLandscape(mode)
     return bit.band(mode or Screen:getRotationMode(), 1) == 1
 end
@@ -436,7 +450,7 @@ end
 -- 拼页配对规则：当前页 cur 始终在右，左页为前一页 cur-1。
 -- 翻页一次一对：下一对右侧页 = cur+2；上一对右侧页：若当前左边已空(cur=1)或已到上一对则退 2。
 function ComicAssistant:spreadTurnTarget(cur, diff)
-    local n = self.ui.paging.number_of_pages or 0
+    local n = (self.ui.paging and self.ui.paging.number_of_pages) or spreadPageCount(self) or 0
     if n <= 0 then n = 999999 end
     local target = diff > 0 and (cur + 2) or (cur - 2)
     -- 从右页 cur=2 往前退一对应到 cur=1 的「(空,1)」视图，保持不重复读页
@@ -446,7 +460,7 @@ function ComicAssistant:spreadTurnTarget(cur, diff)
 end
 
 function ComicAssistant:installPageTurnHook()
-    local paging = self.ui.paging
+    local paging = self.ui.paging or (isPaginatedDoc(self.ui) and self.ui.rolling) or nil
     if not paging or paging._comicassistant_turn_hooked then return end
     local orig = paging.onGotoViewRel
     paging._comicassistant_orig_onGotoViewRel = orig
@@ -457,14 +471,17 @@ function ComicAssistant:installPageTurnHook()
             return plugin:webtoonTurn(p, diff, no_page_turn)
         end
         if plugin:spreadActive() and type(diff) == "number" and diff ~= 0 then
-            local target = plugin:spreadTurnTarget(p.current_page, diff)
-            p:setPagePosition(target, 0)
-            if target == p.current_page then
+            local cur_pg = p.current_page or (plugin.ui.view.state and plugin.ui.view.state.page) or 1
+            local target = plugin:spreadTurnTarget(cur_pg, diff)
+            if p.setPagePosition then p:setPagePosition(target, 0) end
+            if target == cur_pg then
                 if plugin.ui.handleEvent then
-                    plugin.ui:handleEvent(Event:new("PageUpdate", p.current_page))
+                    plugin.ui:handleEvent(Event:new("PageUpdate", target))
                 end
-            else
+            elseif p._gotoPage then
                 p:_gotoPage(target)
+            elseif p.onGotoPage then
+                p:onGotoPage(target)
             end
             UIManager:setDirty(nil, "full")
             return true
@@ -518,6 +535,25 @@ function ComicAssistant:installSpreadHook()
                             y + (off and off.y or 0), va.w, va.h)
                     end
                 end
+            end
+        end
+    end
+    -- CREngine paged view (AZW3 manga etc.): drawPageView is used instead of drawSinglePage.
+    if not view._comicassistant_cre_draw_hooked and view.drawPageView then
+        local orig_dpv = view.drawPageView
+        view._comicassistant_orig_drawPageView = orig_dpv
+        view._comicassistant_cre_draw_hooked = true
+        view.drawPageView = function(v, bb, x, y)
+            if plugin:spreadActive() and v.document then
+                local ok, err = pcall(plugin.drawCreSpreadPages, plugin, v, bb, x, y)
+                if ok then return end
+                logger.warn("comicassistant CRE spread failed, fallback native:", err)
+                plugin._spread_on = false
+            end
+            orig_dpv(v, bb, x, y)
+            if isPaginatedDoc(plugin.ui) then
+                plugin:applyEnhanceDirect(bb, x, y, v.visible_area and v.visible_area.w or v.dimen.w,
+                    v.visible_area and v.visible_area.h or v.dimen.h)
             end
         end
     end
@@ -631,10 +667,10 @@ function ComicAssistant:spreadActive()
     return masterEnabled() and settingEnabled(SETTING_SPREAD)
         and self._spread_on
         and isLandscape()   -- 拼页时已自动切横屏
-        and self.ui.paging and self.ui.view and self.ui.view.document
+        and isPaginatedDoc(self.ui) and self.ui.view and self.ui.view.document
 end
 
-local function spreadPageCount(plugin)
+spreadPageCount = function(plugin)
     local doc = plugin.ui and plugin.ui.view and plugin.ui.view.document
     if not doc then return 0 end
     local n = doc.getPageCount and doc:getPageCount() or 0
@@ -726,6 +762,104 @@ local function findInkRect(tile, full_w, full_h)
     return { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
 end
 
+
+-- === CREngine paged pure-comic spread stitching (safe scaled buffers) ===
+-- Render one CREngine page to a standalone BB8 and return a scaled+cropped BB8.
+function ComicAssistant:creRenderScaledPage(page, target_w, target_h)
+    local doc = self.ui.view.document
+    local Geom = require("ui/geometry")
+    local BlitbufferMod = require("ffi/blitbuffer")
+    local Screen = require("device").screen
+    -- Use the engine's current page geometry; for pure comics page fills the engine page
+    local scr_w, scr_h = Screen:getWidth(), Screen:getHeight()
+    -- Portrait reference size: use fixed portrait orientation dimensions from settings/view
+    local portrait_h = math.max(scr_w, scr_h)
+    local portrait_w = math.min(scr_w, scr_h)
+    local ph = portrait_h - 60
+    if ph < 100 or ph > portrait_h + 50 then ph = portrait_h - 40 end
+    local pw = portrait_w - 12
+
+    local render_bb = BlitbufferMod.new(pw, ph)
+    local saved_page = (doc.getCurrentPage and doc:getCurrentPage()) or page
+    local rect = Geom:new{ x = 0, y = 0, w = pw, h = ph }
+    doc:gotoPage(page)
+    render_bb:paintRect(0, 0, pw, ph, BlitbufferMod.COLOR_WHITE)
+    -- Use CreDocument:drawCurrentView which manages the engine's draw buffer properly
+    doc:drawCurrentView(render_bb, 0, 0, rect)
+    if saved_page ~= page then pcall(function() doc:gotoPage(saved_page) end) end
+
+    -- Find ink bounding box to trim margins
+    local data, stride = ffi.cast("const uint8_t*", render_bb.data), tonumber(render_bb.stride)
+    local minx, miny, maxx, maxy = pw, ph, -1, -1
+    if data and stride then
+        for yy = 0, ph - 1, 4 do
+            local row = yy * stride
+            for xx = 0, pw - 1, 4 do
+                if data[row + xx] < 215 then
+                    if xx < minx then minx = xx end; if xx > maxx then maxx = xx end
+                    if yy < miny then miny = yy end; if yy > maxy then maxy = yy end
+                end
+            end
+        end
+    end
+    local cropped
+    if maxx > minx and maxy > miny then
+        local iw, ih = maxx - minx + 1, maxy - miny + 1
+        local tmp = BlitbufferMod.new(iw, ih)
+        tmp:blitFrom(render_bb, 0, 0, minx, miny, iw, ih)
+        cropped = tmp
+    else
+        cropped = render_bb:copy()
+    end
+    render_bb:free()
+
+    local scale = math.min(target_w / cropped:getWidth(), target_h / cropped:getHeight())
+    local nw = math.max(1, math.floor(cropped:getWidth() * scale + 0.5))
+    local nh = math.max(1, math.floor(cropped:getHeight() * scale + 0.5))
+    local scaled = cropped:scale(nw, nh)
+    if scaled ~= cropped then cropped:free() end
+    return scaled
+end
+
+function ComicAssistant:drawCreSpreadPages(view, bb, x, y)
+    local doc = view.document
+    local st = view.state or {}
+    local cur = st.page or (self.ui.rolling and self.ui.rolling.current_page) or 1
+    local full_w = (self.ui.dimen and self.ui.dimen.w) or view.dimen.w
+    local full_h = (self.ui.dimen and self.ui.dimen.h) or view.dimen.h
+    clearSpreadCanvas(view, bb, x, y)
+    local prev_page = math.max(1, cur - 1)
+    local has_prev = cur > 1
+    local GAP = 6
+    local rtl = self:spreadOrder() == "rtl"
+
+    if not has_prev then
+        local half_w = math.floor(full_w / 2)
+        local slot_x = rtl and (x + half_w) or x
+        local img = self:creRenderScaledPage(cur, half_w, full_h)
+        bb:blitFrom(img, slot_x + math.floor((half_w - img:getWidth()) / 2), y + math.floor((full_h - img:getHeight()) / 2), 0, 0, img:getWidth(), img:getHeight())
+        img:free()
+    else
+        local left_pg = rtl and cur or prev_page
+        local right_pg = rtl and prev_page or cur
+        local wslot = math.floor((full_w - GAP) / 2)
+        local img_l = self:creRenderScaledPage(left_pg, wslot, full_h)
+        local img_r = self:creRenderScaledPage(right_pg, wslot, full_h)
+        bb:blitFrom(img_l, x + math.floor((wslot - img_l:getWidth()) / 2), y + math.floor((full_h - img_l:getHeight()) / 2), 0, 0, img_l:getWidth(), img_l:getHeight())
+        bb:blitFrom(img_r, x + wslot + GAP + math.floor((wslot - img_r:getWidth()) / 2), y + math.floor((full_h - img_r:getHeight()) / 2), 0, 0, img_r:getWidth(), img_r:getHeight())
+        img_l:free()
+        img_r:free()
+    end
+    -- Re-sync engine viewport and current page so subsequent page turns render normally
+    pcall(function()
+        if view.visible_area and view.visible_area.w > 0 then
+            doc:setViewDimen(view.visible_area)
+        end
+        doc:gotoPage(cur)
+    end)
+    self:applyEnhanceDirect(bb, x, y, full_w, full_h)
+end
+
 -- 阅读顺序：默认 "rtl"（从右往左/日漫：右页先读 = 前一页 cur-1，左页后读 = 当前页 cur，即 [cur | cur-1]）；
 -- 设为 "ltr"（从左往右）则左页 = 前一页 cur-1、右页 = 当前页 cur，即 [cur-1 | cur]。
 function ComicAssistant:spreadOrder()
@@ -764,28 +898,21 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
         if not sz or sz.w <= 0 or sz.h <= 0 then return nil end
         local rw, rh = math.floor(sz.w * zoom + 0.5), math.floor(sz.h * zoom + 0.5)
         local full_rect = Geom:new{ x = 0, y = 0, w = rw, h = rh }
-        local tile
+        local crop
         if doc.renderPage then
-            local ok, t = pcall(doc.renderPage, doc, pageno, full_rect, zoom, rotation, gamma, saturation)
-            if ok then tile = t end
+            local ok, tile = pcall(doc.renderPage, doc, pageno, full_rect, zoom, rotation, gamma, saturation)
+            if ok and tile then crop = findInkRect(tile, rw, rh) end
         end
-        if not tile or not tile.bb then return nil end
-        local crop = findInkRect(tile, rw, rh) or { x = 0, y = 0, w = rw, h = rh }
-        crop.tile = tile
+        if not crop then
+            crop = { x = 0, y = 0, w = rw, h = rh }
+        end
         return crop
     end
-    local function blitCrop(crop, px, py)
-        local tile = crop.tile
-        if not tile or not tile.bb then return end
-        local sx = crop.x - (tile.excerpt and tile.excerpt.x or 0)
-        local sy = crop.y - (tile.excerpt and tile.excerpt.y or 0)
-        if bb.getInverse and bb:getInverse() == 1 and bb.invertblitFrom then
-            bb:invertblitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
-        elseif doc.sw_dithering and bb.ditherblitFrom then
-            bb:ditherblitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
-        else
-            bb:blitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
-        end
+    -- Always draw via doc:drawPage with the crop rect so engine tile coordinates and
+    -- non-full-page tiles map correctly (blitFrom on raw tiles caused white/misplaced spreads).
+    local function drawCrop(crop, px, py, pageno, zoom)
+        doc:drawPage(bb, px, py, crop, pageno, zoom, rotation, gamma, saturation)
+        self:applyEnhanceRect(bb, px, py, crop.w, crop.h)
     end
 
     local GAP = 4 -- 中间只留 4px 呼吸缝
@@ -822,8 +949,8 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
             local x0 = x + math.max(0, math.floor((full_w - (cl.w + GAP + cr.w)) / 2))
             local y_l = y + math.floor((full_h - cl.h) / 2)
             local y_r = y + math.floor((full_h - cr.h) / 2)
-            blitCrop(cl, x0, y_l)
-            blitCrop(cr, x0 + cl.w + GAP, y_r)
+            drawCrop(cl, x0, y_l, p_left_pg, z)
+            drawCrop(cr, x0 + cl.w + GAP, y_r, p_right_pg, z)
             return
         end
     end
@@ -842,7 +969,7 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
         local slot_x = rtl and (x + half_w) or x
         local px = slot_x + math.floor((half_w - cl.w) / 2)
         local py = y + math.floor((full_h - cl.h) / 2)
-        blitCrop(cl, px, py)
+        drawCrop(cl, px, py, cur, z)
     end
 end
 
@@ -1136,6 +1263,7 @@ function ComicAssistant:ensureWebtoonPagePlan(pageno)
 end
 
 function ComicAssistant:webtoonActive()
+    if isPaginatedDoc(self.ui) and self.ui.rolling then return false end
     return masterEnabled() and settingEnabled(SETTING_WEBTOON) and self._wt_on == true
         and self.ui.paging and self.ui.view and self.ui.view.document
         and not self.ui.view.page_scroll
@@ -1691,7 +1819,7 @@ end
 
 function ComicAssistant:onSwipeFullRefresh(ges)
     if not masterEnabled() or not settingEnabled(SETTING_SWIPE_FULL_REFRESH) then return false end
-    if not (self.ui.paging and self.ui.view) then return false end
+    if not (self.ui.paging and self.ui.view) and not isPaginatedDoc(self.ui) then return false end
     local p = ges.start_pos or ges.pos
     if p then
         if not inRatioZone(p.x, p.y, BOTTOM_FIFTH_ZONE) then return false end
@@ -1710,7 +1838,7 @@ end
 -- 位移阈值 80px，一次下拉只全刷一次，回拖或松手后复位。
 function ComicAssistant:tryBottomPullFullRefresh(ges)
     if not masterEnabled() or not settingEnabled(SETTING_SWIPE_FULL_REFRESH) then return false end
-    if not (self.ui.paging and self.ui.view) then return false end
+    if not (self.ui.paging and self.ui.view) and not isPaginatedDoc(self.ui) then return false end
     local sdx, sdy = gesDelta(ges)
     if sdy < 40 then
         self._bottom_pull_fr_done = nil
@@ -1745,7 +1873,7 @@ function ComicAssistant:dragPanActive()
         self:_diag("dragPanActive: not landscape (" .. tostring(Screen:getRotationMode()) .. ")")
         return false
     end
-    if not (self.ui.paging and self.ui.zooming and self.ui.view) then
+    if not ((self.ui.paging and self.ui.zooming) or isPaginatedDoc(self.ui)) then
         self:_diag("dragPanActive: not paging doc")
         return false
     end
@@ -1948,7 +2076,6 @@ function ComicAssistant:preapplyRotationZoom(mode)
             local old_trim = conf and conf.trim_page
             if conf and old_trim ~= 3 and conf.text_wrap ~= 1 then conf.trim_page = 3 end
             local sw, sh = Screen:getWidth(), Screen:getHeight()
-            zooming.rotation = mode
             zooming.dimen = { w = sh, h = sw }
             local ok, z = pcall(self.twoScreenFactor, self, zooming)
             zooming.rotation, zooming.dimen = old_rot, old_dimen
@@ -1964,7 +2091,6 @@ function ComicAssistant:preapplyRotationZoom(mode)
             or zooming.kopt_zoom_factor or 1
     end
     target_factor = math.max(MIN_ZOOM, math.min(MAX_ZOOM, roundFactor(target_factor)))
-    zooming.rotation = mode
     zooming.zoom_mode = target_mode
     zooming.kopt_zoom_factor = target_factor
     if zooming._updateConfigurable then pcall(zooming._updateConfigurable, zooming, target_mode) end
@@ -1997,7 +2123,7 @@ end
 -- 捏合(pinch)：转横屏 + 上下拼页；张开(spread)：恢复单页 + 转回竖屏
 function ComicAssistant:onSpreadGesture(ges)
     if not masterEnabled() or not settingEnabled(SETTING_SPREAD) then return false end
-    if not (self.ui.paging and self.ui.view and self.ui.view.document) then return false end
+    if not ((self.ui.paging or isPaginatedDoc(self.ui)) and self.ui.view and self.ui.view.document) then return false end
     local want_on = (ges.ges == "pinch")
     if self._spread_on == want_on then return true end -- 状态没变，吞掉避免误缩放
     self._spread_on = want_on
@@ -2135,6 +2261,10 @@ end
 
 function ComicAssistant:onReaderReady()
     self:applyPanThreshold()
+    if isPaginatedDoc(self.ui) and not (self.ui.paging and self.ui.paging._comicassistant_turn_hooked) then
+        self:installSpreadHook()
+        self:installPageTurnHook()
+    end
     if masterEnabled() and settingEnabled(SETTING_WEBTOON) then
         if self._wt_on and self.ui.view then
             self.ui.view.page_scroll = false
@@ -2159,9 +2289,6 @@ function ComicAssistant:onSetRotationMode(mode)
     -- 旋转广播时 ReaderZooming.rotation/dimen 可能尚未同步，setZoom() 会按旧方向算缩放；
     -- 先同步，避免竖屏恢复出横屏的 zoom 造成页宽误差、一页翻两次。
     local zooming = self.ui.zooming
-    if zooming and mode ~= nil then
-        zooming.rotation = mode
-    end
     if zooming and zooming.dimen and self.ui.dimen then
         zooming.dimen = self.ui.dimen
     end
@@ -2354,6 +2481,30 @@ function ComicAssistant:applySharpenRect(bb, x, y, w, h)
     for r = 1, rh - 2 do
         ffi.copy(data + stride * (by0 + r) + bx0 + 1, out + rw * r + 1, rw - 2)
     end
+    return true
+end
+
+function ComicAssistant:applyEnhanceDirect(bb, x, y, w, h)
+    if not masterEnabled() then return false end
+    local ag = self:autoGrayEnabled() and self:autoGrayStrength() or 0
+    local sh = self:sharpenEnabled() and self:sharpenStrength() or 0
+    if ag <= 0 and sh <= 0 then
+        self:_agDiag("skip-disabled-direct")
+        return false
+    end
+    local data, stride, bx0, by0, rw, rh = physicalRegion(bb, x, y, w, h)
+    if not data then
+        self:_agDiag("skip-region-direct")
+        return false
+    end
+    local inverse = bb.getInverse and bb:getInverse() == 1
+    if self.native then
+        self.native.ca_enhance(data, stride, bx0, by0, rw, rh, ag, inverse and 1 or 0, sh)
+        self:_agDiag("applied-cre-native", "ag=" .. ag .. " sh=" .. sh)
+        return true
+    end
+    self:applyAutoGrayRect(bb, x, y, w, h)
+    self:applySharpenRect(bb, x, y, w, h)
     return true
 end
 

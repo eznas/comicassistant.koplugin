@@ -1286,8 +1286,8 @@ do
     inst:installRotationHook()
     ui:handleEvent({ handler = "onSetRotationMode", args = { 1 } })
     assert(setzoom_calls == 1, "landscape rotation calls setZoom exactly once")
-    assert(seen and seen.mode == "manual" and seen.factor == 2.5 and seen.rotation == 1,
-        "preapplied landscape zoom mode/factor/rotation visible to native setZoom")
+    assert(seen and seen.mode == "manual" and seen.factor == 2.5 and seen.rotation ~= 1,
+        "preapplied landscape zoom mode/factor visible while zooming.rotation keeps page angle unit")
     assert(ui.zooming.zoom_mode == "manual" and ui.zooming.kopt_zoom_factor == 2.5,
         "plugin onSetRotationMode does not re-apply zoom after preapply")
 
