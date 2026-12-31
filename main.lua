@@ -280,6 +280,25 @@ function ComicAssistant:installRotationHook()
             end
             return orig_sd(um, widget, refreshtype, region, dither)
         end
+        -- 预置旋转后的缩放模式/比例：让原生 SetDimensions → ReaderZooming:onSetDimensions → setZoom()
+        -- 直接用目标比例算一次正确的 zoom，插件 onSetRotationMode 不再重复 SetZoomPan/SetZoomMode/setZoom。
+        local mode = event.args and event.args[1]
+        if mode ~= nil then
+            local old_mode = Screen:getRotationMode()
+            if mode == old_mode then
+                plugin._rot_noop = true
+            elseif bit.band(mode, 1) ~= bit.band(old_mode, 1) then
+                if plugin:webtoonActive() then
+                    plugin._rot_skip_zoom = true -- 分屏由 locateWebtoonView/getZoom hook 自管缩放
+                elseif masterEnabled() and settingEnabled(SETTING_PINCH)
+                   and plugin.ui.paging and plugin.ui.zooming and plugin.ui.view
+                   and not plugin._spread_on and not plugin.ui.view.page_scroll then
+                    if plugin:preapplyRotationZoom(mode) then
+                        plugin._rot_zoom_preapplied = true
+                    end
+                end
+            end
+        end
         if not plugin._notification_cls then
             local ok_n, cls = pcall(require, "ui/widget/notification")
             plugin._notification_cls = ok_n and cls or false
@@ -290,6 +309,7 @@ function ComicAssistant:installRotationHook()
         local ok, ret = pcall(orig_handleEvent, u, event, ...)
         if orig_notify then Notif.notify = orig_notify end
         UIManager.setDirty = orig_sd
+        plugin._rot_zoom_preapplied, plugin._rot_skip_zoom, plugin._rot_noop = nil, nil, nil
         if not ok then error(ret) end
         return ret
     end
@@ -1872,6 +1892,57 @@ function ComicAssistant:applyZoomFactor(factor)
     return factor
 end
 
+-- 旋转前预置目标缩放模式/比例（不触发 setZoom/recalculate）：
+-- 原生 ReaderView:rotate 换方向时 SetDimensions → ReaderZooming:onSetDimensions → setZoom() 会算一次 zoom，
+-- 预先写好 zoom_mode/kopt_zoom_factor 并同步 rotation，这一次 setZoom 就按记忆比例算出正确值，
+-- 插件 onSetRotationMode 不再重复 SetZoomPan/SetZoomMode/setZoom（省掉 2~3 次 recalculate）。
+function ComicAssistant:preapplyRotationZoom(mode)
+    local zooming, view = self.ui.zooming, self.ui.view
+    if not (zooming and view and self.ui.paging) or view.page_scroll then return false end
+    local target_mode, target_factor
+    if isLandscape(mode) then
+        self:captureSystemZoom(zooming)
+        target_factor = G_reader_settings:readSetting(SETTING_ZOOM_LANDSCAPE)
+        if not target_factor then
+            -- 未记忆过比例：用旋转后的屏幕尺寸与旋转角计算「一页两屏」默认比例
+            -- （此时 Screen 尚未切换，临时换到 zooming 上算完再恢复；同时临时关闭 auto-bbox 扫描）
+            local old_rot, old_dimen = zooming.rotation, zooming.dimen
+            local conf = view.document and view.document.configurable
+            local old_trim = conf and conf.trim_page
+            if conf and old_trim ~= 3 and conf.text_wrap ~= 1 then conf.trim_page = 3 end
+            local sw, sh = Screen:getWidth(), Screen:getHeight()
+            zooming.rotation = mode
+            zooming.dimen = { w = sh, h = sw }
+            local ok, z = pcall(self.twoScreenFactor, self, zooming)
+            zooming.rotation, zooming.dimen = old_rot, old_dimen
+            if conf and old_trim ~= nil then conf.trim_page = old_trim end
+            if ok then target_factor = z end
+        end
+        if not target_factor then return false end
+        target_mode = "manual"
+    else
+        target_mode = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_MODE)
+        if not target_mode then return false end
+        target_factor = G_reader_settings:readSetting(SETTING_SYSTEM_ZOOM_FACTOR)
+            or zooming.kopt_zoom_factor or 1
+    end
+    target_factor = math.max(MIN_ZOOM, math.min(MAX_ZOOM, roundFactor(target_factor)))
+    zooming.rotation = mode
+    zooming.zoom_mode = target_mode
+    zooming.kopt_zoom_factor = target_factor
+    if zooming._updateConfigurable then pcall(zooming._updateConfigurable, zooming, target_mode) end
+    view.zoom_mode = target_mode
+    if self.ui.paging then self.ui.paging.zoom_mode = target_mode end
+    local ds = self.ui.doc_settings
+    if ds and ds.saveSetting then
+        ds:saveSetting("zoom_mode", target_mode)
+        ds:saveSetting("kopt_zoom_factor", target_factor)
+    end
+    local conf = view.document and view.document.configurable
+    if conf and conf.zoom_factor ~= nil then conf.zoom_factor = target_factor end
+    return true
+end
+
 -- 竖屏恢复系统缩放设置（orig="koptlistener" 不污染 normal_zoom_mode）
 function ComicAssistant:restoreSystemZoom()
     local zooming = self.ui.zooming
@@ -2045,6 +2116,11 @@ function ComicAssistant:onSetRotationMode(mode)
     end
     if zooming and zooming.dimen and self.ui.dimen then
         zooming.dimen = self.ui.dimen
+    end
+    -- 旋转前已预置缩放模式/比例（或分屏自管/无变化旋转）：不再重复 SetZoomPan/SetZoomMode/setZoom
+    if self._rot_zoom_preapplied or self._rot_skip_zoom or self._rot_noop then
+        self._rot_zoom_preapplied, self._rot_skip_zoom, self._rot_noop = nil, nil, nil
+        return
     end
     -- 拼页模式由 drawSpreadPages 自己算 zoom，跳过缩放恢复
     if self._spread_on then return end

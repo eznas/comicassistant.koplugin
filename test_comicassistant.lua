@@ -1212,4 +1212,47 @@ do
     assert(ui.view.document.configurable.trim_page == 1, "trim_page restored after rotate")
 end
 
+-- 旋转前预置缩放：SetRotationMode 派发前写好 zoom_mode/kopt_zoom_factor/rotation，
+-- 原生 setZoom 一次算对；插件 onSetRotationMode 不再重复 SetZoomPan/SetZoomMode/setZoom
+do
+    SCREEN_MODE = 0
+    SAVED.comicassistant_system_zoom_mode = "page"
+    SAVED.comicassistant_system_zoom_factor = 1.5
+    SAVED.comicassistant_zoom_landscape = 2.5
+    local inst, ui = newInstance()
+    local setzoom_calls = 0
+    local seen = nil
+    ui.zooming._updateConfigurable = function() end
+    ui.doc_settings = { saveSetting = function() end }
+    ui.view.document.configurable = { zoom_factor = 1 }
+    ui.view.zoom_mode = "page"
+    ui.zooming.zoom_mode = "page"
+    ui.zooming.setZoom = function(self)
+        setzoom_calls = setzoom_calls + 1
+        seen = { mode = self.zoom_mode, factor = self.kopt_zoom_factor, rotation = self.rotation }
+        self.zoom_called = true
+    end
+    -- 模拟原生事件链：SetRotationMode → SetDimensions → zooming:setZoom，随后插件 onSetRotationMode
+    ui.handleEvent = function(u, ev)
+        u.zooming:setZoom()
+        inst:onSetRotationMode(ev.args[1])
+        return true
+    end
+    inst:installRotationHook()
+    ui:handleEvent({ handler = "onSetRotationMode", args = { 1 } })
+    assert(setzoom_calls == 1, "landscape rotation calls setZoom exactly once")
+    assert(seen and seen.mode == "manual" and seen.factor == 2.5 and seen.rotation == 1,
+        "preapplied landscape zoom mode/factor/rotation visible to native setZoom")
+    assert(ui.zooming.zoom_mode == "manual" and ui.zooming.kopt_zoom_factor == 2.5,
+        "plugin onSetRotationMode does not re-apply zoom after preapply")
+
+    SCREEN_MODE = 1
+    setzoom_calls = 0
+    ui:handleEvent({ handler = "onSetRotationMode", args = { 0 } })
+    assert(setzoom_calls == 1, "portrait rotation calls setZoom exactly once")
+    assert(ui.zooming.zoom_mode == "page" and ui.zooming.kopt_zoom_factor == 1.5,
+        "preapplied portrait system zoom restored without extra setZoom")
+    SCREEN_MODE = 0
+end
+
 print("comicassistant self-check: all assertions passed")
