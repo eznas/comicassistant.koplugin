@@ -1480,9 +1480,9 @@ end
 -- （KOReader swipe 判定只看时间 <900ms 和位移非 0，不加阈值时边缘轻微滑动就会误旋转）
 function ComicAssistant:rotateGestureAllowed(ges)
     if not masterEnabled() or not self:rotateEdgeEnabled() then return false end
-    -- 竖屏拼接模式下禁用横竖屏切换手势，保留翻页与捏合/张开恢复
-    if self._spread_on and not isLandscape() then
-        self:_diag("rotate gesture disabled in portrait spread mode")
+    -- 拼接模式（横竖屏均）禁用横竖屏切换手势，保留翻页与捏合/张开恢复
+    if self._spread_on then
+        self:_diag("rotate gesture disabled in spread mode")
         return false
     end
     local dir = ges and ges.direction

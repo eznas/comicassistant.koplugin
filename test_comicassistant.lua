@@ -292,13 +292,19 @@ do
            "short edge swipe up must not rotate")
     assert(#events == ev_count, "short swipe must not emit rotation event")
 
-    -- 竖屏拼接模式下禁用旋转手势（允许翻页和捏合/张开恢复）
+    -- 拼接模式（横竖屏均）禁用旋转手势（允许翻页和捏合/张开恢复）
     SCREEN_MODE = 0
     inst._spread_on = true
     assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == false,
            "portrait spread mode disables rotate gesture")
     assert(up.handler({ direction = "north", pos = { x = 950, y = 900 }, end_pos = { x = 950, y = 500 } }) == false,
            "portrait spread mode disables rotate up gesture")
+    SCREEN_MODE = 1
+    assert(down.handler({ direction = "south", pos = { x = 950, y = 500 }, end_pos = { x = 950, y = 900 } }) == false,
+           "landscape spread mode disables rotate gesture")
+    assert(up.handler({ direction = "north", pos = { x = 950, y = 900 }, end_pos = { x = 950, y = 500 } }) == false,
+           "landscape spread mode disables rotate up gesture")
+    SCREEN_MODE = 0
     assert(inst:onDragSwipe({ pos = { x = 100, y = 500 }, end_pos = { x = 400, y = 500 } }) == false,
            "portrait spread mode still allows horizontal page-turn swipe")
     assert(inst:onSpreadGesture({ ges = "spread" }) == true and inst._spread_on == false,
