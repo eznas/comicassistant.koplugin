@@ -676,7 +676,6 @@ function ComicAssistant:drawSingleSpreadFallback(view, bb, x, y, pageno)
     local draw = bb and bb.getInverse and bb:getInverse() == 1 and doc.drawPageInverted or doc.drawPage
     clearSpreadCanvas(view, bb, x, y)
     draw(doc, bb, px, py, rect, pageno, zoom, rotation, st.gamma, st.saturation)
-    self:applyEnhanceRect(bb, px, py, w, h)
 end
 
 -- 扫描渲染出的整页 tile，返回页面坐标系（屏幕缩放像素）里的墨迹包围矩形 {x,y,w,h}。
@@ -758,22 +757,35 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
     end
     local has_prev = prev_page >= 1 and prev_page <= n and not isWideSpread(prev_page)
 
-    -- 渲染整页到目标 zoom 并求墨迹裁剪框（drawPage 传同一 zoom 会命中同一 tile 缓存）
+    -- 渲染整页一次，同时拿到增强 tile 与墨迹裁剪框；直接用 tile 贴屏，
+    -- 避免再调 doc:drawPage 触发第二次 renderPage 光栅化（实测每翻页省 ~500ms）。
     local function measure(pageno, zoom)
         local sz = doc:getPageDimensions(pageno, 1, rotation)
         if not sz or sz.w <= 0 or sz.h <= 0 then return nil end
         local rw, rh = math.floor(sz.w * zoom + 0.5), math.floor(sz.h * zoom + 0.5)
         local full_rect = Geom:new{ x = 0, y = 0, w = rw, h = rh }
-        local crop
+        local tile
         if doc.renderPage then
-            local ok, tile = pcall(doc.renderPage, doc, pageno, full_rect, zoom, rotation, gamma, saturation)
-            if ok and tile then crop = findInkRect(tile, rw, rh) end
+            local ok, t = pcall(doc.renderPage, doc, pageno, full_rect, zoom, rotation, gamma, saturation)
+            if ok then tile = t end
         end
-        if not crop then
-            crop = { x = 0, y = 0, w = rw, h = rh }
-        end
-        -- 额外压掉靠近画面边缘的残余窄白边（最多再收 6% 宽）
+        if not tile or not tile.bb then return nil end
+        local crop = findInkRect(tile, rw, rh) or { x = 0, y = 0, w = rw, h = rh }
+        crop.tile = tile
         return crop
+    end
+    local function blitCrop(crop, px, py)
+        local tile = crop.tile
+        if not tile or not tile.bb then return end
+        local sx = crop.x - (tile.excerpt and tile.excerpt.x or 0)
+        local sy = crop.y - (tile.excerpt and tile.excerpt.y or 0)
+        if bb.getInverse and bb:getInverse() == 1 and bb.invertblitFrom then
+            bb:invertblitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
+        elseif doc.sw_dithering and bb.ditherblitFrom then
+            bb:ditherblitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
+        else
+            bb:blitFrom(tile.bb, px, py, sx, sy, crop.w, crop.h)
+        end
     end
 
     local GAP = 4 -- 中间只留 4px 呼吸缝
@@ -810,9 +822,8 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
             local x0 = x + math.max(0, math.floor((full_w - (cl.w + GAP + cr.w)) / 2))
             local y_l = y + math.floor((full_h - cl.h) / 2)
             local y_r = y + math.floor((full_h - cr.h) / 2)
-            doc:drawPage(bb, x0, y_l, cl, p_left_pg, z, rotation, gamma, saturation)
-            doc:drawPage(bb, x0 + cl.w + GAP, y_r, cr, p_right_pg, z, rotation, gamma, saturation)
-            self:applyEnhanceRect(bb, x0, math.min(y_l, y_r), cl.w + GAP + cr.w, math.max(cl.h, cr.h))
+            blitCrop(cl, x0, y_l)
+            blitCrop(cr, x0 + cl.w + GAP, y_r)
             return
         end
     end
@@ -831,8 +842,7 @@ function ComicAssistant:drawSpreadPages(view, bb, x, y)
         local slot_x = rtl and (x + half_w) or x
         local px = slot_x + math.floor((half_w - cl.w) / 2)
         local py = y + math.floor((full_h - cl.h) / 2)
-        doc:drawPage(bb, px, py, cl, cur, z, rotation, gamma, saturation)
-        self:applyEnhanceRect(bb, px, py, cl.w, cl.h)
+        blitCrop(cl, px, py)
     end
 end
 
@@ -1991,6 +2001,17 @@ function ComicAssistant:onSpreadGesture(ges)
     local want_on = (ges.ges == "pinch")
     if self._spread_on == want_on then return true end -- 状态没变，吞掉避免误缩放
     self._spread_on = want_on
+    -- 拼接态按整页尺寸定位，跳过每新页码的 getAutoBBox 光栅化扫描（实测每翻页 3 次 ~560ms）；
+    -- 退出拼接恢复原值，不影响普通单页阅读的自动裁边。
+    local conf = self.ui.view.document and self.ui.view.document.configurable
+    if not conf then conf = {} ; self.ui.view.document.configurable = conf end
+    if want_on then
+        if self._spread_orig_trim == nil then self._spread_orig_trim = conf.trim_page end
+        conf.trim_page = 3
+    elseif self._spread_orig_trim ~= nil then
+        conf.trim_page = self._spread_orig_trim
+        self._spread_orig_trim = nil
+    end
     self:_diag("spread pages " .. (want_on and "ON" or "OFF"))
     self:installSpreadHook()
     self:installPageTurnHook()

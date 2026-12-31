@@ -482,6 +482,8 @@ do
     local ev_before = #events
     assert(inst:onSpreadGesture({ ges = "pinch" }) == true)
     assert(inst._spread_on == true, "pinch must turn spread on")
+    assert(ui.view.document.configurable.trim_page == 3, "spread mode bypasses auto-bbox scan")
+    assert(inst._spread_orig_trim == nil or inst._spread_orig_trim == 1, "spread mode saves original trim_page")
     assert(events[ev_before + 1].name == "IterateRotation" and events[ev_before + 1].arg == false, "pinch must rotate to landscape (CW)")
     SCREEN_MODE = 1  -- 模拟旋转完成（桩不真的改屏）
 
@@ -505,7 +507,21 @@ do
     end
     ui.view.document.renderPage = stubRender15()
     local clears = {}
-    local fake_bb = { paintRect = function(_, px, py, pw, ph) clears[#clears + 1] = { px, py, pw, ph } end }
+    local fake_bb = {
+        paintRect = function(_, px, py, pw, ph) clears[#clears + 1] = { px, py, pw, ph } end,
+        blitFrom = function(_, src, px, py, sx, sy, w, h)
+            ui.view._draws[#ui.view._draws + 1] = { px = px, py = py, w = w, h = h, page = src.page or 1 }
+        end,
+    }
+    -- 让 renderPage 桩附带页码，供 blitFrom 断言
+    local function tagPage(renderer)
+        return function(_, p, rect, zoom)
+            local t = renderer(_, p, rect, zoom)
+            t.bb.page = p
+            return t
+        end
+    end
+    ui.view.document.renderPage = tagPage(ui.view.document.renderPage)
     for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
     ui.view:drawSinglePage(fake_bb, 0, 0)
     assert(#clears >= 1 and clears[1][3] == ui.view.dimen.w and clears[1][4] == ui.view.dimen.h,
@@ -517,7 +533,7 @@ do
     -- 第 3 页：左=当前页(3)，右=前一页(2)；注入 15% 白边的伪渲染页，验证接缝白边被裁掉
     local ffi = require("ffi")
     local saved_render = ui.view.document.renderPage
-    ui.view.document.renderPage = function(_, p, rect, zoom)
+    ui.view.document.renderPage = tagPage(function(_, p, rect, zoom)
         local w, h = rect.w, rect.h
         local buf = ffi.new("uint8_t[?]", w * h)
         for i = 0, w * h - 1 do buf[i] = 255 end
@@ -530,7 +546,7 @@ do
                         getWidth = function() return w end, getHeight = function() return h end,
                         getRotation = function() return 0 end },
                  excerpt = { x = rect.x or 0, y = rect.y or 0 } }
-    end
+    end)
     for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
     ui.view.state.page = 3
     clears = {}
@@ -551,14 +567,14 @@ do
     SAVED.comicassistant_spread_order = "ltr"
     assert(inst:spreadOrder() == "ltr", "spreadOrder ltr")
     local saved_r2 = ui.view.document.renderPage
-    ui.view.document.renderPage = function(_, p, rect, zoom)
+    ui.view.document.renderPage = tagPage(function(_, p, rect, zoom)
         local w, h = rect.w, rect.h
         local buf = ffi.new("uint8_t[?]", w * h, 255)
         return { bb = { data = buf, stride = w, getType = function() return 1 end,
                         getWidth = function() return w end, getHeight = function() return h end,
                         getRotation = function() return 0 end },
                  excerpt = { x = 0, y = 0 } }
-    end
+    end)
     for i = #ui.view._draws, 1, -1 do ui.view._draws[i] = nil end
     ui.view:drawSinglePage(fake_bb, 0, 0)
     ui.view.document.renderPage = saved_r2
@@ -687,6 +703,7 @@ do
     -- 退出拼页回竖屏（桩不真的改屏，补发 SetRotationMode 模拟旋转广播）
     SCREEN_MODE = 1
     assert(inst:onSpreadGesture({ ges = "spread" }) == true, "spread exits spread")
+    assert(inst._spread_orig_trim == nil, "exit spread clears saved trim_page")
     ui.zooming.zoom_called = false
     SCREEN_MODE = 0
     inst:onSetRotationMode(0)
