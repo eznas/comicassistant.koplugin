@@ -7,6 +7,7 @@
 - 横屏单指拖动：移动视图位置，拖动中不刷新（墨水屏特性），松手时一次性刷新；
   竖屏/流式文档回落原生行为
 - 菜单可分别开关上述手势
+- 兼容漫画格式（comicbridge/）：AZW/AZW3/EPUB/MOBI 纯图漫画提取成缓存 CBZ，用 PDF/CBZ 引擎打开
 
 纯运行时实现，不修改系统文件。
 --]]--
@@ -36,6 +37,23 @@ end
 local function L(zh, en)
     if isZhUi() then return zh end
     return en
+end
+
+-- 兼容漫画格式：AZW/AZW3/EPUB/MOBI 纯图漫画用 PDF/CBZ 引擎打开（见 comicbridge/provider.lua）。
+-- provider 必须在任何文档被打开前注册（含文件浏览器后台提取封面），所以在模块加载时注册；
+-- 加载失败只记日志，不影响其余功能。
+do
+    local ok, mod = pcall(require, "comicbridge/provider")
+    if ok and type(mod) == "table" then
+        mod.L = L
+        local ok_reg, err = pcall(mod.register, mod)
+        if not ok_reg then
+            logger.warn("comicassistant: comic bridge registration failed:", err)
+        end
+        pcall(require("comicbridge/build").sweepOrphans) -- 删书后清理孤儿 CBZ 缓存（每会话一次，代价是逐个读侧车）
+    else
+        logger.warn("comicassistant: comic bridge unavailable:", mod)
+    end
 end
 
 if not pcall(ffi.typeof, "uint8_t") then
@@ -147,6 +165,11 @@ local SETTING_MASTER = "comicassistant_master"
 local SETTING_WEBTOON = "comicassistant_webtoon_split"
 local SETTING_WEBTOON_ON = "comicassistant_webtoon_on"
 local SETTING_SWIPE_FULL_REFRESH = "comicassistant_swipe_full_refresh"
+local SETTING_COMPAT_FORMATS = "comicassistant_compat_formats" -- 与 comicbridge/provider.lua 的 SETTING 同步
+local SETTING_WT_MIN_COEF = "comicassistant_wt_min_coef"       -- 每段最短高度 = 可视高度 × 系数（%）
+local SETTING_WT_MAX_COEF = "comicassistant_wt_max_coef"       -- 每段最长高度 = 可视高度 × 系数（%）
+local DEFAULT_WT_MIN_COEF = 50                                 -- 25-75%，步长 5
+local DEFAULT_WT_MAX_COEF = 125                                -- 100-250%，步长 5
 local WEBTOON_MIN_ASPECT = 2.2      -- 页高/页宽 >= 2.2 才视为长条漫候选
 local WEBTOON_SAMPLE_W = 32         -- 与 zip2cbz 一致的 32 列缩略行墨量
 local WT_INK_WHITE = 0.005
@@ -975,7 +998,8 @@ end
 
 -- === 长条漫自动检测与分屏（白缝 DP 算法移植自 zip2cbz webtoon_plan_pages） ===
 -- 返回 0-based 区间列表 {{a, b, clean}, ...}（左闭右开，a/b 为源图行号）。
-local function webtoonPlanPages(ink, n, full_h)
+-- min_coef/max_coef：段高下/上限 = full_h × 系数（0.5/1.25 默认，菜单「分屏系数」可调）。
+local function webtoonPlanPages(ink, n, full_h, min_coef, max_coef)
     local white = {}
     for y = 0, n - 1 do white[y] = ink[y] < WT_INK_WHITE end
     local first_ink, last_ink = 0, n - 1
@@ -987,8 +1011,8 @@ local function webtoonPlanPages(ink, n, full_h)
     end
     if first_ink >= last_ink then return { { 0, n, true } } end
 
-    local min_h = math.floor(full_h * 0.5 + 0.5)
-    local max_h = math.floor(full_h * (4 / 3) + 0.5)
+    local min_h = math.floor(full_h * (min_coef or 0.5) + 0.5)
+    local max_h = math.floor(full_h * (max_coef or 1.25) + 0.5)
     local max_h_stretch = math.floor(max_h * 1.145 + 0.5)
     local target_h = full_h
 
@@ -1235,6 +1259,70 @@ function ComicAssistant:webtoonViewHeight()
     return h
 end
 
+-- 分屏系数：段高下限/上限 = 屏幕可视高度 × 系数。默认 50%/125%，菜单可调。
+function ComicAssistant:webtoonMinCoef()
+    local v = G_reader_settings:readSetting(SETTING_WT_MIN_COEF)
+    if type(v) == "number" and v >= 25 and v <= 75 then return math.floor(v + 0.5) end
+    return DEFAULT_WT_MIN_COEF
+end
+
+function ComicAssistant:webtoonMaxCoef()
+    local v = G_reader_settings:readSetting(SETTING_WT_MAX_COEF)
+    if type(v) == "number" and v >= 100 and v <= 300 then return math.floor(v + 0.5) end
+    return DEFAULT_WT_MAX_COEF
+end
+
+-- 改完系数清分段缓存并重画当前页，立即生效
+function ComicAssistant:saveWebtoonCoef(key, v)
+    G_reader_settings:saveSetting(key, v)
+    if G_reader_settings.flush then G_reader_settings:flush() end
+    self._wt_pages = {}
+    self:refreshMainMenu()
+    self:requestEnhanceRefresh()
+end
+
+function ComicAssistant:showWebtoonMinCoefDialog()
+    local SpinWidget = require("ui/widget/spinwidget")
+    local cur = self:webtoonMinCoef()
+    UIManager:show(SpinWidget:new{
+        title_text = L("最小分屏系数", "Minimum split coefficient"),
+        info_text = L("每段最短高度 = 屏幕可视高度 × 该系数。25-75%，默认 50%：调小允许切出更短的段，调大避免产生过短的段。",
+            "Minimum segment height = visible viewport height × coefficient. 25-75%, default 50%."),
+        value = cur,
+        value_min = 25,
+        value_max = 75,
+        value_step = 5,
+        default_value = DEFAULT_WT_MIN_COEF,
+        ok_text = L("确定", "OK"),
+        cancel_text = L("取消", "Cancel"),
+        callback = function(widget)
+            local v = widget and widget.value or cur
+            self:saveWebtoonCoef(SETTING_WT_MIN_COEF, v)
+        end,
+    })
+end
+
+function ComicAssistant:showWebtoonMaxCoefDialog()
+    local SpinWidget = require("ui/widget/spinwidget")
+    local cur = self:webtoonMaxCoef()
+    UIManager:show(SpinWidget:new{
+        title_text = L("最大分屏系数", "Maximum split coefficient"),
+        info_text = L("每段最长高度 = 屏幕可视高度 × 该系数。100-300%，默认 125%：调大一段看得更多（翻页更少），调小段更短（翻页更频繁）。",
+            "Maximum segment height = visible viewport height × coefficient. 100-300%, default 125%."),
+        value = cur,
+        value_min = 100,
+        value_max = 300,
+        value_step = 5,
+        default_value = DEFAULT_WT_MAX_COEF,
+        ok_text = L("确定", "OK"),
+        cancel_text = L("取消", "Cancel"),
+        callback = function(widget)
+            local v = widget and widget.value or cur
+            self:saveWebtoonCoef(SETTING_WT_MAX_COEF, v)
+        end,
+    })
+end
+
 -- 按需计算某页的分屏段：非长条/切不出多段返回 false（缓存负结果，避免每次重绘重算）
 function ComicAssistant:ensureWebtoonPagePlan(pageno)
     self._wt_pages = self._wt_pages or {}
@@ -1251,7 +1339,7 @@ function ComicAssistant:ensureWebtoonPagePlan(pageno)
     if not ink then self._wt_pages[pageno] = false return nil end
     local vw = (self.ui.view.dimen and self.ui.view.dimen.w) or Screen:getWidth()
     local full_h = sz.w * self:webtoonViewHeight() / math.max(1, vw)
-    local pages = webtoonPlanPages(ink, sz.h, full_h)
+    local pages = webtoonPlanPages(ink, sz.h, full_h, self:webtoonMinCoef() / 100, self:webtoonMaxCoef() / 100)
     if not pages or #pages < 2 then
         self._wt_pages[pageno] = false
         return nil
@@ -2585,8 +2673,8 @@ function ComicAssistant:showAbout()
         show_icon = false,
         text = string.format("%s v%s\n\n%s\n\nhttps://github.com/eznas/comicassistant.koplugin",
             L("漫画助手", "Comic Assistant"), meta.version,
-            L("漫画阅读辅助插件：支持画质增强（自动灰度/锐化）、手势跨页拼接、长条漫自动分屏、屏幕旋转与横屏缩放拖动，纯运行时实现，不修改系统文件。",
-              "Comic reading assistant: image enhancement (auto grayscale/sharpening), gesture spread stitching, webtoon auto-split, screen rotation and landscape zoom/pan. Runs at runtime; modifies no system files.")),
+            L("漫画阅读辅助插件：支持画质增强（自动灰度/锐化）、手势跨页拼接、长条漫自动分屏、屏幕旋转与横屏缩放拖动；兼容漫画格式：AZW/AZW3/EPUB/MOBI 纯图漫画用 PDF/CBZ 引擎打开。纯运行时实现，不修改系统文件。",
+              "Comic reading assistant: image enhancement (auto grayscale/sharpening), gesture spread stitching, webtoon auto-split, screen rotation and landscape zoom/pan; image-comic formats: AZW/AZW3/EPUB/MOBI pure-image comics open with the PDF/CBZ engine. Runs at runtime; modifies no system files.")),
     })
 end
 
@@ -2650,6 +2738,30 @@ function ComicAssistant:addToMainMenu(menu_items)
                 callback = function() self:toggleSetting(SETTING_WEBTOON) end,
             },
             {
+                text_func = function()
+                    return string.format(L("分屏系数设定（最小 %d%% / 最大 %d%%）", "Split coefficients (min %d%% / max %d%%)"),
+                        self:webtoonMinCoef(), self:webtoonMaxCoef())
+                end,
+                help_text = L("长条漫每段高度范围：最短 = 屏幕可视高度 × 最小系数（25-75%，默认 50%），最长 = 屏幕可视高度 × 最大系数（100-300%，默认 125%）。点开分别设置。",
+                    "Webtoon segment height range: min = viewport height × min coefficient (25-75%, default 50%), max = viewport height × max coefficient (100-300%, default 125%)."),
+                sub_item_table = {
+                    {
+                        text_func = function()
+                            return string.format(L("最小分屏系数：%d%%", "Minimum split coefficient: %d%%"), self:webtoonMinCoef())
+                        end,
+                        keep_menu_open = true,
+                        callback = function() self:showWebtoonMinCoefDialog() end,
+                    },
+                    {
+                        text_func = function()
+                            return string.format(L("最大分屏系数：%d%%", "Maximum split coefficient: %d%%"), self:webtoonMaxCoef())
+                        end,
+                        keep_menu_open = true,
+                        callback = function() self:showWebtoonMaxCoefDialog() end,
+                    },
+                },
+            },
+            {
                 text = L("对当前文档重新检测分屏", "Re-detect long-strip for current doc"),
                 keep_menu_open = false,
                 callback = function()
@@ -2659,63 +2771,79 @@ function ComicAssistant:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = L("右侧上/下拉：旋转屏幕", "Right-edge swipe up/down: rotate screen"),
-                help_text = L("在屏幕右侧边缘下拉逆时针旋转屏幕、上拉顺时针旋转屏幕。",
-                    "Pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise."),
-                checked_func = function() return self:rotateEdgeEnabled() end,
+                text = L("漫画手势选项", "Gesture options"),
+                help_text = L("集中管理所有手势操作：边缘滑动旋转、双指缩放、单指拖动、捏合拼接、下拉全屏刷新等，点进入子菜单。",
+                    "All gesture options in one place: edge-swipe rotate, pinch zoom, drag pan, spread stitching, pull-down refresh, etc."),
+                sub_item_table = {
+                    {
+                        text = L("右侧上/下拉：旋转屏幕", "Right-edge swipe up/down: rotate screen"),
+                        help_text = L("在屏幕右侧边缘下拉逆时针旋转屏幕、上拉顺时针旋转屏幕。",
+                            "Pull down on the right edge to rotate counter-clockwise, pull up to rotate clockwise."),
+                        checked_func = function() return self:rotateEdgeEnabled() end,
+                        callback = function()
+                            G_reader_settings:saveSetting("comicassistant_rotate_edge", not self:rotateEdgeEnabled())
+                            self:refreshMainMenu()
+                        end,
+                    },
+                    {
+                        text = L("横屏双指扩大/缩小：缩放页面（记忆横屏比例）", "Landscape pinch zoom: zoom page (remembers landscape level)"),
+                        help_text = L("仅在横屏、漫画/PDF 等分页文档生效；旋转回横屏时自动恢复记忆的横屏比例，切回竖屏则恢复系统原本的缩放设置（如适应整页）。",
+                            "Only applies in landscape mode to paginated documents (CBZ/PDF, etc.); restores the remembered landscape zoom level when rotating back to landscape and restores the original system setting (e.g. fit page) when returning to portrait."),
+                        checked_func = function() return settingEnabled(SETTING_PINCH) end,
+                        callback = function() self:toggleSetting(SETTING_PINCH) end,
+                    },
+                    {
+                        text = L("横屏单指拖动：移动视图（松手刷新）", "Landscape single-finger drag: pan view (refresh on release)"),
+                        help_text = L("仅在横屏、分页文档的分页模式生效；拖动过程中不刷新屏幕，松手时一次性移动视图并刷新，以适应墨水屏。连续滚动模式下不接管，回落原生行为。",
+                            "Only applies in landscape mode to paginated documents in paged mode; no redraw during the drag, with a single pan and refresh on release for e-ink. In continuous scrolling mode, native behavior is kept."),
+                        checked_func = function() return settingEnabled(SETTING_DRAG_PAN) end,
+                        callback = function() self:toggleSetting(SETTING_DRAG_PAN) end,
+                    },
+                    {
+                        text = L("捏合：转横屏跨页拼接", "Pinch: switch to landscape and stitch spread"),
+                        help_text = L("分页文档中双指捏合：保持当前页不变并转横屏，当前页与前一页去白边无缝拼接（翻页一次一对；具体左右顺序由下方「阅读顺序」决定）；双指张开：恢复单页并转回竖屏。仅对 CBZ/PDF 等分页文档生效。",
+                            "Pinch in on a paginated document: rotate to landscape and seamlessly stitch the current and previous pages after trimming white margins (one spread per page turn; left/right order set by Reading order below). Spread fingers: return to a single page in portrait. Only applies to paginated documents (CBZ/PDF, etc.)."),
+                        checked_func = function() return settingEnabled(SETTING_SPREAD) end,
+                        callback = function() self:toggleSetting(SETTING_SPREAD) end,
+                    },
+                    {
+                        text_func = function()
+                            return L("阅读顺序：", "Reading order: ") ..
+                                (self:spreadOrder() == "rtl"
+                                    and L("从右往左（日漫）", "Right to left (Japanese manga)")
+                                    or L("从左往右", "Left to right"))
+                        end,
+                        help_text = L("决定捏合拼接时两页的位置：从右往左＝前一页在右、当前页在左（先读右后读左）；从左往右＝前一页在左、当前页在右（先读左后读右）。点击立即切换并保持菜单打开。",
+                            "Sets the page positions when stitching spreads: right to left = previous page on the right, current page on the left; left to right = previous page on the left, current page on the right. Tap to switch immediately without closing the menu."),
+                        keep_menu_open = true,
+                        callback = function(touch_menu)
+                            G_reader_settings:saveSetting(SETTING_SPREAD_ORDER, self:spreadOrder() == "rtl" and "ltr" or "rtl")
+                            if touch_menu and touch_menu.updateItems then
+                                touch_menu:updateItems()
+                            else
+                                self:refreshMainMenu()
+                            end
+                            -- 菜单还开着，只标记待全刷，等用户关闭菜单时统一刷干净
+                            if self._spread_on then self._pending_enhance_refresh = true end
+                        end,
+                    },
+                    {
+                        text = L("屏幕下方 1/5 下拉全屏刷新", "Bottom 1/5 pull-down full refresh"),
+                        help_text = L("在屏幕下方 1/5 区域向下滑动，强制全屏刷新清除墨水屏残影；右侧边缘下拉仍为旋转，互不冲突。",
+                            "Swipe down in the bottom 1/5 of the screen to force a full refresh and clear e-ink ghosting; right-edge pull-down still rotates and does not conflict."),
+                        checked_func = function() return settingEnabled(SETTING_SWIPE_FULL_REFRESH) end,
+                        callback = function() self:toggleSetting(SETTING_SWIPE_FULL_REFRESH) end,
+                    },
+                },
+            },
+            {
+                text = L("兼容漫画格式（AZW/AZW3/EPUB/MOBI 用 CBZ 引擎打开）", "Image-comic formats (open AZW/AZW3/EPUB/MOBI with the CBZ engine)"),
+                help_text = L("纯图漫画（AZW/AZW3/EPUB/MOBI）不再走文字排版引擎：打开时提取图片转成缓存 CBZ，用 PDF/CBZ 引擎渲染，对比度、白色阈值、去水印等分页文档的操作全部可用，拼页/分屏/画质增强也直接生效。首次打开需要转换（耗时与文件大小成正比，缓存约等于原书大小，在 koreader/cache/comicassistant/bridge），之后秒开。出版方漫画里夹带的文字页（目录、版权页、章节标题）用文字引擎排成图片，保留在原来的位置。文字书自动回落原来的引擎。对某本书要强制转换或排除：文件浏览器长按 →「打开方式」选「漫画助手：兼容漫画」或原引擎。修改后对下次打开的书生效。",
+                    "Pure-image comics (AZW/AZW3/EPUB/MOBI) no longer go through the text layout engine: on open, the images are extracted into a cached CBZ and rendered by the PDF/CBZ engine, so every paginated-document option (contrast, white threshold, dewatering, ...) works, as do spread stitching, webtoon split and image enhancement. The first open converts the book (time scales with file size; the cache is about the size of the book and lives in koreader/cache/comicassistant/bridge), later opens are instant. Text pages inside such comics (TOC, copyright, chapter titles) are laid out by the text engine and kept in place as image pages. Text books fall back to the original engine automatically. To force or exclude a single book: long-press it in the file browser, Open with, and pick Comic Assistant: image-comic bridge or the original engine. Takes effect on the next book you open."),
+                checked_func = function() return G_reader_settings:readSetting(SETTING_COMPAT_FORMATS) ~= false end,
                 callback = function()
-                    G_reader_settings:saveSetting("comicassistant_rotate_edge", not self:rotateEdgeEnabled())
-                    self:refreshMainMenu()
+                    G_reader_settings:saveSetting(SETTING_COMPAT_FORMATS, G_reader_settings:readSetting(SETTING_COMPAT_FORMATS) == false)
                 end,
-            },
-            {
-                text = L("横屏双指扩大/缩小：缩放页面（记忆横屏比例）", "Landscape pinch zoom: zoom page (remembers landscape level)"),
-                help_text = L("仅在横屏、漫画/PDF 等分页文档生效；旋转回横屏时自动恢复记忆的横屏比例，切回竖屏则恢复系统原本的缩放设置（如适应整页）。",
-                    "Only applies in landscape mode to paginated documents (CBZ/PDF, etc.); restores the remembered landscape zoom level when rotating back to landscape and restores the original system setting (e.g. fit page) when returning to portrait."),
-                checked_func = function() return settingEnabled(SETTING_PINCH) end,
-                callback = function() self:toggleSetting(SETTING_PINCH) end,
-            },
-            {
-                text = L("横屏单指拖动：移动视图（松手刷新）", "Landscape single-finger drag: pan view (refresh on release)"),
-                help_text = L("仅在横屏、分页文档的分页模式生效；拖动过程中不刷新屏幕，松手时一次性移动视图并刷新，以适应墨水屏。连续滚动模式下不接管，回落原生行为。",
-                    "Only applies in landscape mode to paginated documents in paged mode; no redraw during the drag, with a single pan and refresh on release for e-ink. In continuous scrolling mode, native behavior is kept."),
-                checked_func = function() return settingEnabled(SETTING_DRAG_PAN) end,
-                callback = function() self:toggleSetting(SETTING_DRAG_PAN) end,
-            },
-            {
-                text = L("捏合：转横屏跨页拼接", "Pinch: switch to landscape and stitch spread"),
-                help_text = L("分页文档中双指捏合：保持当前页不变并转横屏，当前页与前一页去白边无缝拼接（翻页一次一对；具体左右顺序由下方「阅读顺序」决定）；双指张开：恢复单页并转回竖屏。仅对 CBZ/PDF 等分页文档生效。",
-                    "Pinch in on a paginated document: rotate to landscape and seamlessly stitch the current and previous pages after trimming white margins (one spread per page turn; left/right order set by Reading order below). Spread fingers: return to a single page in portrait. Only applies to paginated documents (CBZ/PDF, etc.)."),
-                checked_func = function() return settingEnabled(SETTING_SPREAD) end,
-                callback = function() self:toggleSetting(SETTING_SPREAD) end,
-            },
-            {
-                text_func = function()
-                    return L("阅读顺序：", "Reading order: ") ..
-                        (self:spreadOrder() == "rtl"
-                            and L("从右往左（日漫）", "Right to left (Japanese manga)")
-                            or L("从左往右", "Left to right"))
-                end,
-                help_text = L("决定捏合拼接时两页的位置：从右往左＝前一页在右、当前页在左（先读右后读左）；从左往右＝前一页在左、当前页在右（先读左后读右）。点击立即切换并保持菜单打开。",
-                    "Sets the page positions when stitching spreads: right to left = previous page on the right, current page on the left; left to right = previous page on the left, current page on the right. Tap to switch immediately without closing the menu."),
-                keep_menu_open = true,
-                callback = function(touch_menu)
-                    G_reader_settings:saveSetting(SETTING_SPREAD_ORDER, self:spreadOrder() == "rtl" and "ltr" or "rtl")
-                    if touch_menu and touch_menu.updateItems then
-                        touch_menu:updateItems()
-                    else
-                        self:refreshMainMenu()
-                    end
-                    -- 菜单还开着，只标记待全刷，等用户关闭菜单时统一刷干净
-                    if self._spread_on then self._pending_enhance_refresh = true end
-                end,
-            },
-            {
-                text = L("屏幕下方 1/5 下拉全屏刷新", "Bottom 1/5 pull-down full refresh"),
-                help_text = L("在屏幕下方 1/5 区域向下滑动，强制全屏刷新清除墨水屏残影；右侧边缘下拉仍为旋转，互不冲突。",
-                    "Swipe down in the bottom 1/5 of the screen to force a full refresh and clear e-ink ghosting; right-edge pull-down still rotates and does not conflict."),
-                checked_func = function() return settingEnabled(SETTING_SWIPE_FULL_REFRESH) end,
-                callback = function() self:toggleSetting(SETTING_SWIPE_FULL_REFRESH) end,
             },
             {
                 text = L("关于", "About"),
@@ -2724,7 +2852,7 @@ function ComicAssistant:addToMainMenu(menu_items)
             },
         },
     }
-    menu_items.comicassistant.sub_item_table.max_per_page = 14 -- 让 13 项在一页内全部显示，不分页
+    -- 9 项（含手势子菜单）一页内显示完，无需 max_per_page
 end
 
 function ComicAssistant:toggleSetting(key)

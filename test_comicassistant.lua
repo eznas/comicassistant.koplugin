@@ -1108,11 +1108,20 @@ do
     assert(root.checked_func() == true, "checkmark_callback toggles master")
     local has_swipe_item = false
     for _, item in ipairs(root.sub_item_table) do
-        if item.text == "屏幕下方 1/5 下拉全屏刷新" then has_swipe_item = true end
+        for _, sub in ipairs(item.sub_item_table or {}) do
+            if sub.text == "屏幕下方 1/5 下拉全屏刷新" then has_swipe_item = true end
+        end
     end
     assert(has_swipe_item, "swipe full refresh menu item present")
     local st = root.sub_item_table
-    assert(#st == 13 and st.max_per_page >= #st, "submenu items must fit on one page (max_per_page >= #items), got " .. #st)
+    assert(#st == 10, "submenu items: 6 quality + split coef + re-detect + gesture submenu + compat formats + about, got " .. #st)
+    -- 兼容漫画格式：在手势子菜单之后、关于之前，默认开，点击切换设置键（provider 未在桩环境加载时菜单仍可用）
+    SAVED.comicassistant_compat_formats = nil
+    assert(st[9].text:find("兼容漫画格式") and st[9].checked_func() == true, "compat formats item before about, default on")
+    st[9].callback()
+    assert(SAVED.comicassistant_compat_formats == false and st[9].checked_func() == false, "compat formats toggle off")
+    st[9].callback()
+    assert(SAVED.comicassistant_compat_formats == true, "compat formats toggle back on")
     SAVED.comicassistant_auto_gray = true
     SAVED.comicassistant_sharpen = true
     assert(st[1].checked_func() == true and type(st[2].text_func) == "function" and st[2].text_func():find("强度"),
@@ -1121,12 +1130,28 @@ do
            "sharpen strength right after sharpen")
     SAVED.comicassistant_auto_gray = false
     assert(st[5].text == "长条漫自动检测分屏" and st[5].checked_func, "webtoon auto split menu item at index 5")
-    assert(st[7].text == "右侧上/下拉：旋转屏幕" and st[7].checked_func, "merged rotate menu item at index 7")
+    -- 分屏系数设定：单菜单项收拢两项，顶层显示当前值，子菜单分别设置
+    local coef = st[6]
+    assert(coef.text_func():find("分屏系数设定（最小 50%% / 最大 125%%）") and type(coef.sub_item_table) == "table"
+        and #coef.sub_item_table == 2, "webtoon split coef item defaults 50/125")
+    assert(coef.sub_item_table[1].text_func():find("最小分屏系数：50%%")
+        and coef.sub_item_table[2].text_func():find("最大分屏系数：125%%"), "coef submenu shows both values")
+    -- 手势子菜单：6 个手势项收拢到 st[8]
+    local gs = st[8].sub_item_table
+    assert(st[8].text == "漫画手势选项" and type(gs) == "table" and #gs == 6, "gesture submenu with 6 items before compat formats")
+    local gs_texts = {}
+    for _, it in ipairs(gs) do gs_texts[it.text_func and it.text_func() or it.text] = true end
+    assert(gs_texts["右侧上/下拉：旋转屏幕"] and gs_texts["横屏双指扩大/缩小：缩放页面（记忆横屏比例）"]
+        and gs_texts["横屏单指拖动：移动视图（松手刷新）"] and gs_texts["捏合：转横屏跨页拼接"]
+        and gs_texts["屏幕下方 1/5 下拉全屏刷新"]
+        and next(gs_texts) ~= nil and (gs_texts["阅读顺序：从右往左（日漫）"] or gs_texts["阅读顺序：从左往右"]),
+        "gesture submenu collects all 6 gesture items")
+    assert(gs[1].text == "右侧上/下拉：旋转屏幕" and gs[1].checked_func, "rotate menu item first in gesture submenu")
     SAVED.comicassistant_rotate_edge = nil
     assert(inst:rotateEdgeEnabled() == true, "rotate edge default on")
-    assert(st[7].checked_func() == true, "merged rotate checked_func on")
-    st[7].callback()
-    assert(inst:rotateEdgeEnabled() == false and SAVED.comicassistant_rotate_edge == false, "merged rotate toggle off")
+    assert(gs[1].checked_func() == true, "gesture rotate checked_func on")
+    gs[1].callback()
+    assert(inst:rotateEdgeEnabled() == false and SAVED.comicassistant_rotate_edge == false, "gesture rotate toggle off")
     SAVED.comicassistant_rotate_edge = nil
 end
 
@@ -1137,6 +1162,7 @@ do
     SAVED.language = "en"
     bi:addToMainMenu(menu_items)
     assert(menu_items.comicassistant.text == "Comic Assistant", "English main menu title")
+    assert(menu_items.comicassistant.sub_item_table[9].text:find("Image%-comic formats"), "English submenu item (compat formats)")
     assert(menu_items.comicassistant.sub_item_table[1].text:find("Real%-time auto grayscale"), "English submenu item")
     SAVED.language = "zh_CN"
     bi:addToMainMenu(menu_items)

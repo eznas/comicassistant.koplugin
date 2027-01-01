@@ -4,6 +4,7 @@ A KOReader plugin for reading comics and manga. Runs entirely at runtime, modifi
 
 ## Features
 
+- **Image-comic formats (AZW/AZW3/EPUB/MOBI)**: pure-image comics in these formats are opened with KOReader's PDF/CBZ engine (MuPDF) instead of the text layout engine. On first open the images are extracted into a cached CBZ (`koreader/cache/comicassistant/bridge`, about the size of the book; time scales with file size), so every paginated-document option works (contrast, white threshold, dewatering, reflow, ...) and spread stitching, webtoon split and image enhancement apply directly, with none of the margins/pagination of the reflowable engine. Text pages that publisher comics carry (table of contents, copyright, recap, ...) are kept in AZW/AZW3: those passages are laid out by KOReader's own crengine into image pages at their original position, using the font and font size of your text-book settings. Later opens are instant. Text books fall back to their original engine automatically. On by default; to force or exclude a single book, use the file browser's *Open with* and pick *Comic Assistant: image-comic bridge* or the original engine.
 - **Webtoon long-strip auto split**: automatically detects tall webtoon pages and splits them into screen-sized segments at white gaps using dynamic programming over row ink (same algorithm as zip2cbz). The original file is never modified; remembers the decision per book, supports re-detection, end-of-book notification, next-segment prefetch and NEON-accelerated ink scanning.
 - **Real-time auto grayscale (black-level correction)**: computes the black point per page using the KCC autolevel algorithm (max of the dark-tone mode and the 8th percentile) to turn washed-out ink into pure black. Enabled by default at 60% strength (100% applies full black-level correction; larger values may increase ghosting).
 - **Real-time sharpening (line enhancement)**: 3x3 cross unsharp mask with 10 levels from 50% to 500%, enabled by default at 200%, accelerated by a C/NEON native library with automatic fallback to pure Lua. 150-250% usually works well on e-ink.
@@ -34,7 +35,7 @@ Three precompiled native ABI libraries are included: `lib/armv7_hardfp` (Kobo), 
 
 ## Compatibility
 
-Tested with KOReader v2026.07.2 on a Kobo Daylight (186, i.MX6 Cortex-A9, 8bpp). Only applies to 8-bit grayscale framebuffers and paginated documents (CBZ/PDF, etc.); reflowable documents such as EPUB and color screens are skipped automatically.
+Tested with KOReader v2026.07.2 on a Kobo Daylight (186, i.MX6 Cortex-A9, 8bpp). Image enhancement, gestures and splitting only apply to 8-bit grayscale framebuffers and paginated documents (CBZ/PDF, etc.); reflowable documents and color screens are skipped automatically. The image-comic bridge turns AZW/AZW3/EPUB/MOBI pure-image comics into CBZ first, so they get all of these features too; it only uses KOReader's bundled libarchive (zip I/O) and MuPDF, plus crengine and LodePNG for the text pages of mixed books.
 
 ## Building the native library from source
 
@@ -45,9 +46,17 @@ bash build_native.sh
 Self-test:
 
 ```bash
-luajit test_comicassistant.lua
+luajit test_comicassistant.lua   # stubbed, pure logic
 ```
+
+The image-comic bridge self-test needs a real KOReader runtime (emulator or device luajit with libarchive/MuPDF):
+
+```bash
+cd <koreader dir> && ./luajit <plugin dir>/test_comicbridge.lua <fixtures dir> <plugin dir> <page count of comic.epub>
+```
+
+The fixtures directory must contain `comic.epub` (pure-image comic), `novel.epub` (text book), `comic.azw3`, `comic.mobi`, `novel.azw3` and `novel.mobi` (generatable from `pages/001.jpg...` with kindling-cli).
 
 ## License
 
-AGPL-3.0
+AGPL-3.0. `comicbridge/kf8extractor.lua` is vendored from [Darthagnon/azwreader-koreader](https://github.com/Darthagnon/azwreader-koreader) (GPL-3.0-or-later); local changes are marked with `comicassistant patch` comments.
