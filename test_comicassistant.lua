@@ -638,6 +638,30 @@ do
     ui2.ui.paging = false -- EPUB
     local inst2 = setmetatable({ ui = ui2.ui }, { __index = inst })
     assert(inst2:blockHold() == false, "reflowable doc falls through to native hold")
+
+    -- 长按角区在 KOReader 手势设置里绑定了动作（如截图）时必须放行，
+    -- 否则全局 hold 屏蔽区会先吞掉事件，角区手势永远收不到。
+    local function inBottomRight(ev)
+        return ev and ev.pos and ev.pos.x > 700 and ev.pos.y > 1100
+    end
+    ui._zones = {
+        hold_bottom_right_corner = { gs_range = { match = function(_, ev) return inBottomRight(ev) end } },
+        hold_top_left_corner = { gs_range = { match = function() return false end } },
+    }
+    ui.gestures = {
+        ignore_hold_corners = false,
+        gestures = { hold_top_right_corner = { { action = "refresh_content" } } },
+    }
+    local corner_hold = { ges = "hold", pos = { x = 790, y = 1190 } }
+    assert(inst:blockHold(corner_hold) == true, "configured gesture in another corner does not disable blocking here")
+    ui.gestures.gestures.hold_bottom_right_corner = { { action = "screenshot" } }
+    assert(inst:blockHold(corner_hold) == false, "configured hold-corner gesture must be let through (screenshot)")
+    assert(hold_zones.hold.handler(corner_hold) == false, "registered hold zone handler must also let it through")
+    assert(inst:blockHold({ ges = "hold", pos = { x = 400, y = 600 } }) == true, "hold outside configured corner still blocked")
+    ui.gestures.ignore_hold_corners = true
+    assert(inst:blockHold(corner_hold) == true, "ignore_hold_corners on -> gesture will not run, block again")
+    ui.gestures.ignore_hold_corners = false
+    assert(inst:blockHold({ ges = "hold" }) == true, "hold without pos still blocked")
 end
 
 -- 15) 普通横屏翻页：临时清零 zoom_overlap 让每次平移整屏，调用后恢复
@@ -1001,6 +1025,46 @@ do
     for i = 0, 64 * 64 - 1 do bz._buf[i] = 120 + (i % 7) end
     assert(inst:applyDenoiseRect(bz, 0, 0, 64, 64) == false, "strength 0 must skip")
 
+    -- 上限 200：超过按 200 处理
+    SAVED.comicassistant_denoise_strength = 250
+    assert(inst:denoiseStrength() == 200, "denoise strength clamps to 200 (got " .. tostring(inst:denoiseStrength()) .. ")")
+    SAVED.comicassistant_denoise_strength = 200
+    -- 100 以上不再线性过冲，而是放宽差值门限：竖条纹 200/160 交替（差 40）
+    -- 中心 200：100% 时门限 24 跨门被排除 → 保持 200；200% 时门限 48 纳入 160 邻居 → 降到 173
+    local function stripes()
+        local b = makeBB(32, 32)
+        for y = 0, 31 do for x = 0, 31 do b._buf[y * 32 + x] = (x % 2 == 0) and 200 or 160 end end
+        return b
+    end
+    SAVED.comicassistant_denoise_strength = 100
+    local b100 = stripes()
+    assert(inst:applyDenoiseRect(b100, 0, 0, 32, 32) == true)
+    assert(b100._buf[10 * 32 + 10] == 200, "100%% keeps gate 24: 40-level neighbour excluded, got " .. b100._buf[10 * 32 + 10])
+    SAVED.comicassistant_denoise_strength = 200
+    local b200 = stripes()
+    assert(inst:applyDenoiseRect(b200, 0, 0, 32, 32) == true)
+    assert(b200._buf[10 * 32 + 10] == 173, "200%% widens gate to 48: neighbour averaged, got " .. b200._buf[10 * 32 + 10])
+    -- 150%：门限 36，差 40 的邻居仍被排除（保持 200）
+    SAVED.comicassistant_denoise_strength = 150
+    local b150 = stripes()
+    assert(inst:applyDenoiseRect(b150, 0, 0, 32, 32) == true)
+    assert(b150._buf[10 * 32 + 10] == 200, "150%% gate 36 still excludes 40-level neighbour")
+    -- 200% 不会越过均值：平坦随机噪声区输出应落在邻居均值附近（不再是 100% 的过冲反相）
+    SAVED.comicassistant_denoise_strength = 200
+    local bo = makeBB(64, 64)
+    math.randomseed(7)
+    for i = 0, 64 * 64 - 1 do bo._buf[i] = 128 + math.random(-12, 12) end
+    assert(inst:applyDenoiseRect(bo, 0, 0, 64, 64) == true)
+    local sum200 = 0
+    for y = 1, 62 do for x = 1, 62 do
+        local v = bo._buf[y * 64 + x]
+        assert(v >= 116 and v <= 140, "200%% must not overshoot on flat noise (got " .. v .. ")")
+        sum200 = sum200 + v
+    end end
+    local mean200 = sum200 / (62 * 62)
+    assert(math.abs(mean200 - 128) < 1.5, "200%% flat noise mean must stay ~128, got " .. mean200)
+    SAVED.comicassistant_denoise_strength = 40
+
     -- 默认开启；开关切换
     SAVED.comicassistant_denoise = nil
     SAVED.comicassistant_denoise_strength = nil
@@ -1154,6 +1218,27 @@ do
         end
         assert(ndiff2 == 0, "native two-pass denoise must equal lua path, diffs=" .. ndiff2)
         SAVED.comicassistant_denoise_twice = nil
+
+        -- 150% / 200%（门限放宽路径）：原生 NEON 与 Lua 回退同样逐像素一致
+        SAVED.comicassistant_denoise_twice = nil
+        for _, st in ipairs({ 150, 200 }) do
+            SAVED.comicassistant_denoise_strength = st
+            local bx = makeBB(64, 64, 0)
+            local bx_ref = makeBB(64, 64, 0)
+            math.randomseed(123 + st)
+            for i = 0, 64 * 64 - 1 do
+                local v = 140 + math.random(-30, 30)
+                bx._buf[i] = v; bx_ref._buf[i] = v
+            end
+            assert(inst:applyDenoiseRect(bx, 0, 0, 64, 64) == true, "native denoise " .. st .. "% should process")
+            assert(inst_lua:applyDenoiseRect(bx_ref, 0, 0, 64, 64) == true)
+            local dx = 0
+            for i = 0, 64 * 64 - 1 do
+                if bx._buf[i] ~= bx_ref._buf[i] then dx = dx + 1 end
+            end
+            assert(dx == 0, "native denoise at " .. st .. "% must equal lua path, diffs=" .. dx)
+        end
+        SAVED.comicassistant_denoise_strength = 40
     end
 end
 

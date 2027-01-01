@@ -127,11 +127,22 @@ static const uint32_t ca_dn_avg_recip[10] = {
     0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192, 7282
 };
 
+/* Same mapping as comicassist.c: 0..100 -> blend%, 100..200 -> blend 100%
+ * with the neighbour gate widening 24..48. */
+static int ca_dn_blend(int strength) { return strength > 100 ? 100 : strength; }
+static int ca_dn_gate(int strength)
+{
+    if (strength <= 100) return 24;
+    if (strength > 200) strength = 200;
+    return 24 + ((strength - 100) * 24) / 100;
+}
+
 static void ca_denoise_row_neon(const uint8_t *prev, const uint8_t *cur,
                                 const uint8_t *next, uint8_t *out,
                                 int w, int strength)
 {
-    const int T = 24;
+    const int T = ca_dn_gate(strength);
+    const int blend = ca_dn_blend(strength);
     const uint8x16_t vt = vdupq_n_u8((uint8_t)T);
     uint16_t sumbuf[16] __attribute__((aligned(16)));
     uint8_t cntbuf[16] __attribute__((aligned(16)));
@@ -163,7 +174,7 @@ static void ca_denoise_row_neon(const uint8_t *prev, const uint8_t *cur,
             const int cnt = cntbuf[k];
             const int sum = sumbuf[k];
             const int avg = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_dn_avg_recip[cnt]) >> 16);
-            const int d = (avg - cc0) * strength;
+            const int d = (avg - cc0) * blend;
             const int res = cc0 + (d + ((d >> 31) | 1) * 50) / 100;
             out[c + k] = (uint8_t)(res < 0 ? 0 : (res > 255 ? 255 : res));
         }
@@ -178,7 +189,7 @@ static void ca_denoise_row_neon(const uint8_t *prev, const uint8_t *cur,
         CA_ACC1(next[c - 1]); CA_ACC1(next[c]); CA_ACC1(next[c + 1]);
 #undef CA_ACC1
         v = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_dn_avg_recip[cnt]) >> 16);
-        int d = (v - cc) * strength;
+        int d = (v - cc) * blend;
         int res = cc + (d + ((d >> 31) | 1) * 50) / 100;
         if (res < 0) res = 0; else if (res > 255) res = 255;
         out[c] = (uint8_t)res;
@@ -194,6 +205,6 @@ void ca_denoise_neon(uint8_t *data, int stride, int x0, int y0, int w, int h,
                      int strength, int passes)
 {
     if (!data || w < 3 || h < 3 || strength <= 0) return;
-    if (strength > 100) strength = 100;
+    if (strength > 200) strength = 200;
     ca_denoise_stream(data, stride, x0, y0, w, h, strength, passes, ca_denoise_row_neon);
 }

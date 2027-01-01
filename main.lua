@@ -195,9 +195,13 @@ local DEFAULT_PAN_THRESHOLD = 30 -- dp，横屏拖动触发阈值（原生 35dp�
 local ROTATE_SWIPE_MIN_RATIO = 0.12 -- 屏高比例
 local ROTATE_SWIPE_MIN_DP = 60 -- 且不小于 60dp
 local DEFAULT_AUTO_GRAY_STRENGTH = 60 -- 百分比，默认 60%，避免过强对比导致残影加重
--- 降噪阈值：3x3 邻域内与中心差值 |n-c| <= DENOISE_T 的邻居才参与平均（固定，与强度解耦）
+-- 降噪阈值：3x3 邻域内与中心差值 |n-c| <= T 的邻居才参与平均。
+-- 强度 0..100：混合比例 = 强度%，T 固定 24；强度 100..200：混合保持 100%，T 从 24 线性放宽到 48
+-- （100 以上若继续线性混合会越过均值把残余噪点反相，所以改为放宽门限吸收更淡的文字边缘伪影）。
 local DENOISE_T = 24
-local DEFAULT_DENOISE_STRENGTH = 40 -- 百分比，0 = 不处理，100 = 完全取合格邻居均值
+local DENOISE_T_MAX = 48
+local DENOISE_MAX = 200
+local DEFAULT_DENOISE_STRENGTH = 40 -- 百分比，0 = 不处理，100 = 完全取合格邻居均值，200 = 满混合 + 门限 48
 -- 锐化 10 挡：50..500%，步长 50（每挡 +50%）
 local SHARPEN_LEVELS = { 50, 100, 150, 200, 250, 300, 350, 400, 450, 500 }
 local DEFAULT_SHARPEN_LEVEL = 4 -- 对应 200%
@@ -2084,9 +2088,41 @@ function ComicAssistant:skipSystemGestureZone(ges, tag)
     return false
 end
 
+-- Gestures 插件的四个长按角区手势（用户可分别绑定动作，如截图）。
+-- 本插件的全屏 hold 屏蔽区在 DepGraph 里排在它们之前（本插件按路径字母序先初始化），
+-- 若直接返回 true，角区手势永远收不到事件——所以命中已配置动作的角区时要放行。
+local HOLD_CORNER_GESTURES = {
+    "hold_top_left_corner", "hold_top_right_corner",
+    "hold_bottom_left_corner", "hold_bottom_right_corner",
+}
+
+-- 触点是否落在「已配置动作的长按角区」内。完全按 Gestures 插件的判定条件来：
+-- gestureAction 里 action_list 为 nil 或全局忽略角区长按（ignore_hold_corners）时不动手。
+function ComicAssistant:holdGestureWillHandle(ges)
+    if not ges or not ges.pos then return false end
+    local gestures = self.ui.gestures
+    local zones = self.ui._zones
+    if not gestures or not gestures.gestures or not zones then return false end
+    if gestures.ignore_hold_corners then return false end
+    for _, id in ipairs(HOLD_CORNER_GESTURES) do
+        if gestures.gestures[id] ~= nil then
+            local z = zones[id]
+            if z and z.gs_range and z.gs_range:match(ges) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- 漫画分页文档下屏蔽系统长按选词/OCR 复制；返回 true 消费手势（不触发 ReaderHighlight）。
-function ComicAssistant:blockHold()
+-- 但长按角区若在 KOReader 手势设置里绑定了动作（如截图），必须放行给 Gestures 插件。
+function ComicAssistant:blockHold(ges)
     if not masterEnabled() or not self.ui.paging then return false end
+    if self:holdGestureWillHandle(ges) then
+        self:_diag("hold: let configured corner gesture run")
+        return false
+    end
     self:_diag("block system hold (OCR/text selection)")
     return true
 end
@@ -2546,7 +2582,7 @@ function ComicAssistant:denoiseStrength()
     local v = G_reader_settings:readSetting(SETTING_DENOISE_STRENGTH)
     if type(v) ~= "number" then return DEFAULT_DENOISE_STRENGTH end
     v = math.floor(v + 0.5)
-    if v < 0 then return 0 elseif v > 100 then return 100 end
+    if v < 0 then return 0 elseif v > DENOISE_MAX then return DENOISE_MAX end
     return v
 end
 
@@ -2574,8 +2610,12 @@ function ComicAssistant:applyDenoiseRect(bb, x, y, w, h)
         self._denoise_buf = out
         self._denoise_cap = need
     end
-    local T = DENOISE_T
     local floor = math.floor
+    local T, blend = DENOISE_T, strength
+    if strength > 100 then
+        T = DENOISE_T + floor((strength - 100) * (DENOISE_T_MAX - DENOISE_T) / 100)
+        blend = 100
+    end
     for _ = 1, passes do
         for r = 1, rh - 2 do
             local row = data + stride * (by0 + r) + bx0
@@ -2597,9 +2637,9 @@ function ComicAssistant:applyDenoiseRect(bb, x, y, w, h)
                 local d = avg - cc
                 local vv
                 if d >= 0 then
-                    vv = cc + floor((d * strength + 50) / 100)
+                    vv = cc + floor((d * blend + 50) / 100)
                 else
-                    vv = cc - floor((-d * strength + 50) / 100)
+                    vv = cc - floor((-d * blend + 50) / 100)
                 end
                 if vv < 0 then vv = 0 elseif vv > 255 then vv = 255 end
                 orow[c] = vv
@@ -2758,10 +2798,10 @@ function ComicAssistant:showDenoiseStrengthDialog()
     local cur = self:denoiseStrength()
     UIManager:show(SpinWidget:new{
         title_text = L("实时降噪强度", "Denoise strength"),
-        info_text = L("只平均与中心灰度差 ≤ 24 的邻居：数值越大去噪越狠，0% 等同关闭；线条与网点始终受差值门限保护。",
-            "Averages only neighbours within ±24 gray levels of the centre: higher values smooth more, 0% equals off; lines and screentones stay protected by the range gate."),
+        info_text = L("0–100%：只平均与中心灰度差 ≤ 24 的邻居，数值越大混合越彻底；100–200%：保持满混合，同时把差值门限从 24 逐步放宽到 48，可清掉文字边缘更淡的压缩噪点/伪影。0% 等同关闭。",
+            "0-100%: averages neighbours within ±24 gray levels of the centre, higher blends more. 100-200%: keeps a full blend and widens the gate from 24 up to 48, clearing fainter compression noise/halos around text. 0% equals off."),
         value = cur,
-        value_min = 0, value_max = 100, value_step = 5, value_hold_step = 10,
+        value_min = 0, value_max = DENOISE_MAX, value_step = 5, value_hold_step = 10,
         default_value = DEFAULT_DENOISE_STRENGTH,
         unit = "%",
         ok_text = L("确定", "OK"),
@@ -2859,8 +2899,8 @@ function ComicAssistant:addToMainMenu(menu_items)
                 text_func = function()
                     return string.format(L("实时降噪强度：%d%%", "Denoise strength: %d%%"), self:denoiseStrength())
                 end,
-                help_text = L("0% 等同关闭，100% 完全取合格邻居的均值；默认 40%，线条偏细的作品可降到 25-30%。",
-                    "0% equals off; 100% fully replaces the centre with the mean of qualifying neighbours. Default 40%; drop to 25-30% for very fine line work."),
+                help_text = L("0% 等同关闭；100% 完全取合格邻居（±24）的均值；100% 以上保持满混合并把差值门限放宽至最多 ±48，可清掉文字边缘更淡的压缩伪影。默认 40%；线条偏细的作品可降到 25-30%。",
+                    "0% equals off; 100% fully replaces the centre with the mean of qualifying neighbours (±24). Above 100% the blend stays full while the gate widens up to ±48, clearing fainter compression artifacts around text. Default 40%; drop to 25-30% for very fine line work."),
                 keep_menu_open = true,
                 callback = function() self:showDenoiseStrengthDialog() end,
             },

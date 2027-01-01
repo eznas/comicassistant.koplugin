@@ -135,10 +135,31 @@ int ca_auto_gray(uint8_t *data, int stride, int x0, int y0, int w, int h, int st
  * excluded across edges because their step exceeds the threshold; symmetric
  * linear ramps average back to the centre, so gradients survive intact.
  * Border rows/cols are left untouched (same semantics as the Lua fallback).
- * strength in 0..100, passes 1 (normal) or 2 (stronger: clears the residual
- * halo of pixels 2px from a line, at the cost of a second scan).
+ * strength in 0..200:
+ *   0..100   blend = strength%, gate T = 24
+ *   100..200 blend stays 100% and the gate widens from 24 to 48
+ *            (T = 24 + (strength-100)*24/100)
+ * Blending past 100% is deliberately not linear: avg is already fully applied at
+ * 100%, so a 200% linear blend would overshoot the mean and merely invert the
+ * residual noise. Widening T instead lets faint compression halo around text
+ * (25..48 gray levels off the paper) join the average.
+ * passes 1 (normal) or 2 (stronger: clears the residual halo of pixels 2px from
+ * a line, at the cost of a second scan).
  */
 #define CA_DENOISE_T 24
+#define CA_DENOISE_T_MAX 48
+
+/* Blend factor (%) and neighbour gate T for a 0..200 strength. */
+static int ca_denoise_blend(int strength)
+{
+    return strength > 100 ? 100 : strength;
+}
+static int ca_denoise_gate(int strength)
+{
+    if (strength <= 100) return CA_DENOISE_T;
+    if (strength > 200) strength = 200;
+    return CA_DENOISE_T + ((strength - 100) * (CA_DENOISE_T_MAX - CA_DENOISE_T)) / 100;
+}
 /* avg = (sum + cnt/2) / cnt without a runtime integer division (ARMv7-A has no
  * hardware udiv; gcc emits an __aeabi_uidiv libcall per pixel, ~3x slower in
  * practice). ceil(65536/cnt) reciprocal, verified exact for cnt 1..9 and
@@ -154,19 +175,21 @@ static void ca_denoise_row_scalar(const uint8_t *prev, const uint8_t *cur,
                                   const uint8_t *next, uint8_t *out,
                                   int w, int strength)
 {
+    const int T = ca_denoise_gate(strength);
+    const int blend = ca_denoise_blend(strength);
     out[0] = cur[0];
     out[w - 1] = cur[w - 1];
     for (int c = 1; c < w - 1; c++) {
         const int cc = cur[c];
         int sum = cc, cnt = 1;
         int v;
-#define CA_ACC(v) do { int t_ = (v); int d_ = t_ - cc; if (d_ <= CA_DENOISE_T && -d_ <= CA_DENOISE_T) { sum += t_; cnt++; } } while (0)
+#define CA_ACC(v) do { int t_ = (v); int d_ = t_ - cc; if (d_ <= T && -d_ <= T) { sum += t_; cnt++; } } while (0)
         CA_ACC(prev[c - 1]); CA_ACC(prev[c]); CA_ACC(prev[c + 1]);
         CA_ACC(cur[c - 1]);                   CA_ACC(cur[c + 1]);
         CA_ACC(next[c - 1]); CA_ACC(next[c]); CA_ACC(next[c + 1]);
 #undef CA_ACC
         v = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_avg_recip[cnt]) >> 16);
-        int d = (v - cc) * strength;
+        int d = (v - cc) * blend;
         /* branchless round-half-away-from-zero: (d>>31)|1 is -1 or +1 */
         int res = cc + (d + ((d >> 31) | 1) * 50) / 100;
         if (res < 0) res = 0; else if (res > 255) res = 255;
@@ -232,7 +255,7 @@ void ca_denoise(uint8_t *data, int stride, int x0, int y0, int w, int h,
                 int strength, int passes)
 {
     if (!data || w < 3 || h < 3 || strength <= 0) return;
-    if (strength > 100) strength = 100;
+    if (strength > 200) strength = 200;
 #ifdef HAVE_NEON
     if (has_neon()) {
         ca_denoise_neon(data, stride, x0, y0, w, h, strength, passes);
