@@ -78,6 +78,7 @@ local function loadNativeLib(plugin_dir)
                     void ca_row_ink_neon(const uint8_t *data, int stride, int bw, int bh,
                                          int ex, int ey, int x0, int w, int y_start, int y_end,
                                          int bpp, float *ink);
+                    void ca_denoise(uint8_t *data, int stride, int x0, int y0, int w, int h, int strength, int passes);
                 ]])
                 if not ok2 then return nil end
                 NATIVE_DECLARED = true
@@ -161,6 +162,9 @@ local SETTING_AUTO_GRAY_STRENGTH = "comicassistant_auto_gray_strength"
 local SETTING_SHARPEN = "comicassistant_sharpen"
 local SETTING_SHARPEN_STRENGTH = "comicassistant_sharpen_strength"
 local SETTING_SHARPEN_LEVEL = "comicassistant_sharpen_level"
+local SETTING_DENOISE = "comicassistant_denoise"
+local SETTING_DENOISE_STRENGTH = "comicassistant_denoise_strength"
+local SETTING_DENOISE_TWICE = "comicassistant_denoise_twice"
 local SETTING_MASTER = "comicassistant_master"
 local SETTING_WEBTOON = "comicassistant_webtoon_split"
 local SETTING_WEBTOON_ON = "comicassistant_webtoon_on"
@@ -175,8 +179,10 @@ local WEBTOON_SAMPLE_W = 32         -- 与 zip2cbz 一致的 32 列缩略行墨�
 local WT_INK_WHITE = 0.005
 local WT_MIN_SEAM = 8
 local WT_OVERLAP = 20
--- 默认关闭的开关（自动灰度、锐化及其余开关均默认开启）
-local DEFAULT_OFF_SETTINGS = {}
+-- 默认关闭的开关（总开关、自动灰度、降噪、锐化均默认开启；仅「降噪两遍」默认关）
+local DEFAULT_OFF_SETTINGS = {
+    [SETTING_DENOISE_TWICE] = true,
+}
 -- 记录插件接管前的系统缩放设置（竖屏恢复用）
 local SETTING_SYSTEM_ZOOM_MODE = "comicassistant_system_zoom_mode"
 local SETTING_SYSTEM_ZOOM_FACTOR = "comicassistant_system_zoom_factor"
@@ -189,6 +195,13 @@ local DEFAULT_PAN_THRESHOLD = 30 -- dp，横屏拖动触发阈值（原生 35dp�
 local ROTATE_SWIPE_MIN_RATIO = 0.12 -- 屏高比例
 local ROTATE_SWIPE_MIN_DP = 60 -- 且不小于 60dp
 local DEFAULT_AUTO_GRAY_STRENGTH = 60 -- 百分比，默认 60%，避免过强对比导致残影加重
+-- 降噪阈值：3x3 邻域内与中心差值 |n-c| <= T 的邻居才参与平均。
+-- 强度 0..100：混合比例 = 强度%，T 固定 24；强度 100..200：混合保持 100%，T 从 24 线性放宽到 48
+-- （100 以上若继续线性混合会越过均值把残余噪点反相，所以改为放宽门限吸收更淡的文字边缘伪影）。
+local DENOISE_T = 24
+local DENOISE_T_MAX = 48
+local DENOISE_MAX = 200
+local DEFAULT_DENOISE_STRENGTH = 40 -- 百分比，0 = 不处理，100 = 完全取合格邻居均值，200 = 满混合 + 门限 48
 -- 锐化 10 挡：50..500%，步长 50（每挡 +50%）
 local SHARPEN_LEVELS = { 50, 100, 150, 200, 250, 300, 350, 400, 450, 500 }
 local DEFAULT_SHARPEN_LEVEL = 4 -- 对应 200%
@@ -400,8 +413,10 @@ end
 
 function ComicAssistant:enhanceSig(inv)
     local ag = self:autoGrayEnabled() and self:autoGrayStrength() or 0
+    local dn = self:denoiseEnabled() and self:denoiseStrength() or 0
     local sh = self:sharpenEnabled() and self:sharpenStrength() or 0
-    return "ca|" .. ag .. "|" .. sh .. "|" .. (inv or 0)
+    local tw = (dn > 0 and self:denoiseTwiceEnabled()) and 1 or 0
+    return "ca|" .. ag .. "|" .. dn .. "|" .. sh .. "|" .. tw .. "|" .. (inv or 0)
 end
 
 function ComicAssistant:installRenderPageHook()
@@ -424,10 +439,12 @@ function ComicAssistant:renderPageCached(d, pageno, rect, zoom, rotation, gamma,
         return orig(d, pageno, rect, zoom, rotation, gamma, saturation, hinting)
     end
     local ag = self:autoGrayEnabled() and self:autoGrayStrength() or 0
+    local dn = self:denoiseEnabled() and self:denoiseStrength() or 0
     local sh = self:sharpenEnabled() and self:sharpenStrength() or 0
-    if ag <= 0 and sh <= 0 then
+    if ag <= 0 and dn <= 0 and sh <= 0 then
         return orig(d, pageno, rect, zoom, rotation, gamma, saturation, hinting)
     end
+    local dn_passes = (dn > 0 and self:denoiseTwiceEnabled()) and 2 or 1
     -- 先按「原始 hash + 增强签名」命中缓存，命中直接返回已增强 tile，
     -- 跳过原生渲染（原生 base_hash 已被我们替换掉）。
     local ok, base_hash = pcall(d.getFullPageHash, d, pageno, zoom, rotation, gamma, saturation)
@@ -456,10 +473,18 @@ function ComicAssistant:renderPageCached(d, pageno, rect, zoom, rotation, gamma,
     -- bb:copy() 一次 memcpy 保留 stride/rotation/inverse，比新建+blitFrom 更快更安全
     local copy = bb:copy()
     if self.native then
-        self.native.ca_enhance(ffi.cast(UINT8P, copy.data), tonumber(copy.stride),
-            0, 0, w, h, ag, inverse and 1 or 0, sh)
+        -- 处理顺序：降噪 → 自动灰度 → 锐化。降噪放在最前：灰度拉伸与锐化都会放大残余噪点。
+        if dn > 0 and self._native_denoise then
+            self.native.ca_denoise(ffi.cast(UINT8P, copy.data), tonumber(copy.stride), 0, 0, w, h, dn, dn_passes)
+        end
+        if ag > 0 or sh > 0 then
+            self.native.ca_enhance(ffi.cast(UINT8P, copy.data), tonumber(copy.stride),
+                0, 0, w, h, ag, inverse and 1 or 0, sh)
+        end
     else
-        self:applyEnhanceRect(copy, 0, 0, w, h)
+        if dn > 0 then self:applyDenoiseRect(copy, 0, 0, w, h) end
+        if ag > 0 then self:applyAutoGrayRect(copy, 0, 0, w, h) end
+        if sh > 0 then self:applySharpenRect(copy, 0, 0, w, h) end
     end
     local new_tile = newEnhancedTile(copy, tile.excerpt, tile.size)
     new_tile._comicassistant_enhanced = true
@@ -2063,9 +2088,41 @@ function ComicAssistant:skipSystemGestureZone(ges, tag)
     return false
 end
 
+-- Gestures 插件的四个长按角区手势（用户可分别绑定动作，如截图）。
+-- 本插件的全屏 hold 屏蔽区在 DepGraph 里排在它们之前（本插件按路径字母序先初始化），
+-- 若直接返回 true，角区手势永远收不到事件——所以命中已配置动作的角区时要放行。
+local HOLD_CORNER_GESTURES = {
+    "hold_top_left_corner", "hold_top_right_corner",
+    "hold_bottom_left_corner", "hold_bottom_right_corner",
+}
+
+-- 触点是否落在「已配置动作的长按角区」内。完全按 Gestures 插件的判定条件来：
+-- gestureAction 里 action_list 为 nil 或全局忽略角区长按（ignore_hold_corners）时不动手。
+function ComicAssistant:holdGestureWillHandle(ges)
+    if not ges or not ges.pos then return false end
+    local gestures = self.ui.gestures
+    local zones = self.ui._zones
+    if not gestures or not gestures.gestures or not zones then return false end
+    if gestures.ignore_hold_corners then return false end
+    for _, id in ipairs(HOLD_CORNER_GESTURES) do
+        if gestures.gestures[id] ~= nil then
+            local z = zones[id]
+            if z and z.gs_range and z.gs_range:match(ges) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
 -- 漫画分页文档下屏蔽系统长按选词/OCR 复制；返回 true 消费手势（不触发 ReaderHighlight）。
-function ComicAssistant:blockHold()
+-- 但长按角区若在 KOReader 手势设置里绑定了动作（如截图），必须放行给 Gestures 插件。
+function ComicAssistant:blockHold(ges)
     if not masterEnabled() or not self.ui.paging then return false end
+    if self:holdGestureWillHandle(ges) then
+        self:_diag("hold: let configured corner gesture run")
+        return false
+    end
     self:_diag("block system hold (OCR/text selection)")
     return true
 end
@@ -2402,7 +2459,12 @@ function ComicAssistant:initNative()
     if self.native then return true end
     self.native = loadNativeLib(self.path)
     if self.native then
-        logger.info("comicassistant: native helpers loaded")
+        -- ca_denoise 是 0.2.0 新增符号：旧版 .so（softfp/x86_64 未重编时）没有它，
+        -- dlsym 取不到会抛错，这里探测一次，取不到就回落到 Lua 路径。
+        local ok = pcall(function() return self.native.ca_denoise end)
+        self._native_denoise = ok and true or false
+        logger.info("comicassistant: native helpers loaded"
+            .. (self._native_denoise and "" or " (no ca_denoise, use lua denoise)"))
     end
     return self.native ~= nil
 end
@@ -2507,6 +2569,89 @@ function ComicAssistant:applyAutoGrayRect(bb, x, y, w, h)
     return true
 end
 
+function ComicAssistant:denoiseEnabled()
+    return G_reader_settings:readSetting(SETTING_DENOISE) ~= false
+end
+
+-- 降噪两遍（默认关）：第二遍清掉第一遍后线条两侧 2px 内的残留噪点，耗时翻倍
+function ComicAssistant:denoiseTwiceEnabled()
+    return G_reader_settings:readSetting(SETTING_DENOISE_TWICE) == true
+end
+
+function ComicAssistant:denoiseStrength()
+    local v = G_reader_settings:readSetting(SETTING_DENOISE_STRENGTH)
+    if type(v) ~= "number" then return DEFAULT_DENOISE_STRENGTH end
+    v = math.floor(v + 0.5)
+    if v < 0 then return 0 elseif v > DENOISE_MAX then return DENOISE_MAX end
+    return v
+end
+
+-- 实时降噪（保边 σ 滤波，3x3，可 1 或 2 遍）：
+-- 每个像素只把「与中心差值 |n-c| <= DENOISE_T」的 8 邻域邻居纳入平均：
+--   avg = round(sum / cnt)，out = c + (avg - c) * strength / 100
+-- 平坦区邻居全收 → 去纸纹/颗粒/块状噪点；线条与网点跨边差值超阈值 → 被排除，边缘不糊；
+-- 线性渐变上对称邻域均值 ≈ 中心 → 渐变与灰阶过渡原样保留；夜间反色下 |n-c| 不变，直接处理原始像素。
+-- 边界行列保持原样（与锐化一致）。
+function ComicAssistant:applyDenoiseRect(bb, x, y, w, h)
+    if not self:denoiseEnabled() then return false end
+    local strength = self:denoiseStrength()
+    if strength <= 0 then return false end
+    local data, stride, bx0, by0, rw, rh = physicalRegion(bb, x, y, w, h)
+    if not data or rw < 3 or rh < 3 then return false end
+    local passes = self:denoiseTwiceEnabled() and 2 or 1
+    if self.native and self._native_denoise then
+        self.native.ca_denoise(data, stride, bx0, by0, rw, rh, strength, passes)
+        return true
+    end
+    local need = rw * rh
+    local out = self._denoise_buf
+    if not out or self._denoise_cap < need then
+        out = ffi.new("uint8_t[?]", need)
+        self._denoise_buf = out
+        self._denoise_cap = need
+    end
+    local floor = math.floor
+    local T, blend = DENOISE_T, strength
+    if strength > 100 then
+        T = DENOISE_T + floor((strength - 100) * (DENOISE_T_MAX - DENOISE_T) / 100)
+        blend = 100
+    end
+    for _ = 1, passes do
+        for r = 1, rh - 2 do
+            local row = data + stride * (by0 + r) + bx0
+            local up = row - stride
+            local dn = row + stride
+            local orow = out + rw * r
+            for c = 1, rw - 2 do
+                local cc = row[c]
+                local sum, cnt = cc, 1
+                local v = up[c - 1]; if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = up[c];         if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = up[c + 1];     if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = row[c - 1];    if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = row[c + 1];    if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = dn[c - 1];     if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = dn[c];         if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                v = dn[c + 1];     if v - cc <= T and cc - v <= T then sum = sum + v; cnt = cnt + 1 end
+                local avg = floor((sum + floor(cnt / 2)) / cnt)
+                local d = avg - cc
+                local vv
+                if d >= 0 then
+                    vv = cc + floor((d * blend + 50) / 100)
+                else
+                    vv = cc - floor((-d * blend + 50) / 100)
+                end
+                if vv < 0 then vv = 0 elseif vv > 255 then vv = 255 end
+                orow[c] = vv
+            end
+        end
+        for r = 1, rh - 2 do
+            ffi.copy(data + stride * (by0 + r) + bx0 + 1, out + rw * r + 1, rw - 2)
+        end
+    end
+    return true
+end
+
 function ComicAssistant:sharpenEnabled()
     return settingEnabled(SETTING_SHARPEN)
 end
@@ -2600,8 +2745,9 @@ function ComicAssistant:applyEnhanceRect(bb, x, y, w, h)
     -- 缓存增强开启时 renderPage 返回的 tile 已增强，屏幕端再调会二次锐化/拉伸导致画面脏
     if self:cacheEnhanceEnabled() then return false end
     local ag = self:autoGrayEnabled() and self:autoGrayStrength() or 0
+    local dn = self:denoiseEnabled() and self:denoiseStrength() or 0
     local sh = self:sharpenEnabled() and self:sharpenStrength() or 0
-    if ag <= 0 and sh <= 0 then
+    if ag <= 0 and dn <= 0 and sh <= 0 then
         self:_agDiag("skip-disabled")
         return false
     end
@@ -2611,11 +2757,16 @@ function ComicAssistant:applyEnhanceRect(bb, x, y, w, h)
         return false
     end
     local inverse = bb.getInverse and bb:getInverse() == 1
+    local dn_passes = (dn > 0 and self:denoiseTwiceEnabled()) and 2 or 1
     if self.native then
+        if dn > 0 and self._native_denoise then
+            self.native.ca_denoise(data, stride, bx0, by0, rw, rh, dn, dn_passes)
+        end
         self.native.ca_enhance(data, stride, bx0, by0, rw, rh, ag, inverse and 1 or 0, sh)
-        self:_agDiag("applied-native", "ag=" .. ag .. " sh=" .. sh)
+        self:_agDiag("applied-native", "ag=" .. ag .. " dn=" .. dn .. " sh=" .. sh)
         return true
     end
+    if dn > 0 then self:applyDenoiseRect(bb, x, y, w, h) end
     self:applyAutoGrayRect(bb, x, y, w, h)
     self:applySharpenRect(bb, x, y, w, h)
 end
@@ -2635,6 +2786,29 @@ function ComicAssistant:showAutoGrayStrengthDialog()
         callback = function(widget)
             local v = widget and widget.value or cur
             G_reader_settings:saveSetting(SETTING_AUTO_GRAY_STRENGTH, v)
+            if G_reader_settings.flush then G_reader_settings:flush() end
+            self:refreshMainMenu()
+            self:requestEnhanceRefresh()
+        end,
+    })
+end
+
+function ComicAssistant:showDenoiseStrengthDialog()
+    local SpinWidget = require("ui/widget/spinwidget")
+    local cur = self:denoiseStrength()
+    UIManager:show(SpinWidget:new{
+        title_text = L("实时降噪强度", "Denoise strength"),
+        info_text = L("0–100%：只平均与中心灰度差 ≤ 24 的邻居，数值越大混合越彻底；100–200%：保持满混合，同时把差值门限从 24 逐步放宽到 48，可清掉文字边缘更淡的压缩噪点/伪影。0% 等同关闭。",
+            "0-100%: averages neighbours within ±24 gray levels of the centre, higher blends more. 100-200%: keeps a full blend and widens the gate from 24 up to 48, clearing fainter compression noise/halos around text. 0% equals off."),
+        value = cur,
+        value_min = 0, value_max = DENOISE_MAX, value_step = 5, value_hold_step = 10,
+        default_value = DEFAULT_DENOISE_STRENGTH,
+        unit = "%",
+        ok_text = L("确定", "OK"),
+        cancel_text = L("取消", "Cancel"),
+        callback = function(widget)
+            local v = widget and widget.value or cur
+            G_reader_settings:saveSetting(SETTING_DENOISE_STRENGTH, v)
             if G_reader_settings.flush then G_reader_settings:flush() end
             self:refreshMainMenu()
             self:requestEnhanceRefresh()
@@ -2713,6 +2887,29 @@ function ComicAssistant:addToMainMenu(menu_items)
                 help_text = L("100% 为完整黑场校正效果；数值越小越接近原图；数值设置较大可能会加剧残影。", "100% applies full black-level correction; lower values stay closer to the original image. Larger values may increase ghosting."),
                 keep_menu_open = true,
                 callback = function() self:showAutoGrayStrengthDialog() end,
+            },
+            {
+                text = L("实时降噪（压缩伪影/噪点）", "Real-time denoise (compression artifacts / noise)"),
+                help_text = L("对每页做 3x3 保边 σ 滤波（放在灰度与锐化之前）：只平均与中心差值 ≤24 的邻居，平坦区去纸纹、颗粒与块状噪点，线条与网点跨边不参与平均；线性渐变保持不变。仅在漫画/PDF 等分页文档的分页模式生效。",
+                    "Applies a 3x3 edge-preserving sigma filter per page (before grayscale and sharpening): only neighbours within ±24 gray levels of the centre are averaged, so flat areas lose grain, speckle and blocking noise while lines and screentones are excluded across edges; linear gradients are preserved. Only applies to paginated documents (CBZ/PDF, etc.) in paged mode."),
+                checked_func = function() return self:denoiseEnabled() end,
+                callback = function() self:toggleSetting(SETTING_DENOISE) end,
+            },
+            {
+                text_func = function()
+                    return string.format(L("实时降噪强度：%d%%", "Denoise strength: %d%%"), self:denoiseStrength())
+                end,
+                help_text = L("0% 等同关闭；100% 完全取合格邻居（±24）的均值；100% 以上保持满混合并把差值门限放宽至最多 ±48，可清掉文字边缘更淡的压缩伪影。默认 40%；线条偏细的作品可降到 25-30%。",
+                    "0% equals off; 100% fully replaces the centre with the mean of qualifying neighbours (±24). Above 100% the blend stays full while the gate widens up to ±48, clearing fainter compression artifacts around text. Default 40%; drop to 25-30% for very fine line work."),
+                keep_menu_open = true,
+                callback = function() self:showDenoiseStrengthDialog() end,
+            },
+            {
+                text = L("降噪两遍（清除线条旁残留脏边）", "Denoise twice (clear residual halos near lines)"),
+                help_text = L("对每页连续做两遍 3x3 保边 σ 滤波：线条两侧 2px 内的残留噪点由第二遍清掉，代价是耗时翻倍（约多 120ms/页），极细的线和小字会略软。需开启上方「实时降噪」才生效。默认为关。",
+                    "Runs the 3x3 edge-preserving sigma filter twice per page: the second pass removes the residual noise left within 2px of lines, at twice the cost (about +120 ms/page); very fine lines and small text soften slightly. Requires 'Real-time denoise' above. Off by default."),
+                checked_func = function() return self:denoiseTwiceEnabled() end,
+                callback = function() self:toggleSetting(SETTING_DENOISE_TWICE) end,
             },
             {
                 text = L("实时锐化（线条增强）", "Real-time sharpening (line enhancement)"),
@@ -2852,18 +3049,14 @@ function ComicAssistant:addToMainMenu(menu_items)
             },
         },
     }
-    -- 9 项（含手势子菜单）一页内显示完，无需 max_per_page
+    -- 13 项（含手势子菜单）一页内显示完，不分页
+    menu_items.comicassistant.sub_item_table.max_per_page = 15
 end
 
 function ComicAssistant:toggleSetting(key)
-    local enabled
-    if key == SETTING_MASTER then
-        enabled = masterEnabled()
-    elseif DEFAULT_OFF_SETTINGS[key] then
-        enabled = G_reader_settings:readSetting(key) == true
-    else
-        enabled = settingEnabled(key)
-    end
+    local enabled = DEFAULT_OFF_SETTINGS[key]
+        and G_reader_settings:readSetting(key) == true
+        or (not DEFAULT_OFF_SETTINGS[key] and settingEnabled(key))
     G_reader_settings:saveSetting(key, not enabled)
     local ds = self.ui and self.ui.doc_settings
     if key == SETTING_WEBTOON then
@@ -2891,7 +3084,8 @@ function ComicAssistant:toggleSetting(key)
     if key == SETTING_DRAG_PAN or key == SETTING_MASTER then
         self:applyPanThreshold()
     end
-    if key == SETTING_MASTER or key == SETTING_AUTO_GRAY or key == SETTING_SHARPEN then
+    if key == SETTING_MASTER or key == SETTING_AUTO_GRAY
+        or key == SETTING_DENOISE or key == SETTING_DENOISE_TWICE or key == SETTING_SHARPEN then
         self:refreshMainMenu()
         self:requestEnhanceRefresh()
     end

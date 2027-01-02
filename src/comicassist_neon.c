@@ -112,3 +112,99 @@ void ca_sharpen_neon(uint8_t *data, int stride, int x0, int y0, int w, int h, in
     }
     free(b0);
 }
+
+/* ---- ca_denoise_neon: 16 px/iter edge-preserving sigma filter (3x3) ----
+ * The 8-neighbour gather (abs-diff, compare, masked accumulate, count) is the
+ * expensive part and runs 16 pixels at a time on NEON. The tiny per-pixel
+ * finalise step (avg = (sum + cnt/2)/cnt, blend by strength/100) stays scalar
+ * on the stacked sums/counts so the result is bit-identical to ca_denoise.
+ * ARMv7 NEON has no vector integer divide, hence the split; the scalar tail
+ * uses the same reciprocal table as comicassist.c.
+ * Only one row is processed here; row buffering (single pass and the two-pass
+ * ring pipeline) lives in ca_denoise_stream() in comicassist.c.
+ */
+static const uint32_t ca_dn_avg_recip[10] = {
+    0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192, 7282
+};
+
+/* Same mapping as comicassist.c: 0..100 -> blend%, 100..200 -> blend 100%
+ * with the neighbour gate widening 24..48. */
+static int ca_dn_blend(int strength) { return strength > 100 ? 100 : strength; }
+static int ca_dn_gate(int strength)
+{
+    if (strength <= 100) return 24;
+    if (strength > 200) strength = 200;
+    return 24 + ((strength - 100) * 24) / 100;
+}
+
+static void ca_denoise_row_neon(const uint8_t *prev, const uint8_t *cur,
+                                const uint8_t *next, uint8_t *out,
+                                int w, int strength)
+{
+    const int T = ca_dn_gate(strength);
+    const int blend = ca_dn_blend(strength);
+    const uint8x16_t vt = vdupq_n_u8((uint8_t)T);
+    uint16_t sumbuf[16] __attribute__((aligned(16)));
+    uint8_t cntbuf[16] __attribute__((aligned(16)));
+    out[0] = cur[0];
+    out[w - 1] = cur[w - 1];
+    int c = 1;
+    for (; c + 16 <= w - 1; c += 16) {
+        const uint8x16_t cc = vld1q_u8(cur + c);
+        uint16x8_t sumLo = vmovl_u8(vget_low_u8(cc));
+        uint16x8_t sumHi = vmovl_u8(vget_high_u8(cc));
+        uint8x16_t cnt8 = vdupq_n_u8(1);
+#define CA_ACC(ptr) do { \
+            uint8x16_t n_ = vld1q_u8(ptr); \
+            uint8x16_t m_ = vcleq_u8(vabdq_u8(n_, cc), vt); \
+            uint8x16_t k_ = vandq_u8(n_, m_); \
+            sumLo = vaddw_u8(sumLo, vget_low_u8(k_)); \
+            sumHi = vaddw_u8(sumHi, vget_high_u8(k_)); \
+            cnt8 = vsubq_u8(cnt8, m_); \
+        } while (0)
+        CA_ACC(prev + c - 1); CA_ACC(prev + c); CA_ACC(prev + c + 1);
+        CA_ACC(cur + c - 1);                     CA_ACC(cur + c + 1);
+        CA_ACC(next + c - 1); CA_ACC(next + c); CA_ACC(next + c + 1);
+#undef CA_ACC
+        vst1q_u16(sumbuf, sumLo);
+        vst1q_u16(sumbuf + 8, sumHi);
+        vst1q_u8(cntbuf, cnt8);
+        for (int k = 0; k < 16; k++) {
+            const int cc0 = cur[c + k];
+            const int cnt = cntbuf[k];
+            const int sum = sumbuf[k];
+            const int avg = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_dn_avg_recip[cnt]) >> 16);
+            const int d = (avg - cc0) * blend;
+            const int res = cc0 + (d + ((d >> 31) | 1) * 50) / 100;
+            out[c + k] = (uint8_t)(res < 0 ? 0 : (res > 255 ? 255 : res));
+        }
+    }
+    for (; c < w - 1; c++) {
+        const int cc = cur[c];
+        int sum = cc, cnt = 1;
+        int v;
+#define CA_ACC1(vv) do { int t_ = (vv); int d_ = t_ - cc; if (d_ <= T && -d_ <= T) { sum += t_; cnt++; } } while (0)
+        CA_ACC1(prev[c - 1]); CA_ACC1(prev[c]); CA_ACC1(prev[c + 1]);
+        CA_ACC1(cur[c - 1]);                    CA_ACC1(cur[c + 1]);
+        CA_ACC1(next[c - 1]); CA_ACC1(next[c]); CA_ACC1(next[c + 1]);
+#undef CA_ACC1
+        v = (int)((((uint32_t)sum + (uint32_t)(cnt / 2)) * ca_dn_avg_recip[cnt]) >> 16);
+        int d = (v - cc) * blend;
+        int res = cc + (d + ((d >> 31) | 1) * 50) / 100;
+        if (res < 0) res = 0; else if (res > 255) res = 255;
+        out[c] = (uint8_t)res;
+    }
+}
+
+typedef void (*ca_row_fn)(const uint8_t *prev, const uint8_t *cur, const uint8_t *next,
+                          uint8_t *out, int w, int strength);
+extern void ca_denoise_stream(uint8_t *data, int stride, int x0, int y0, int w, int h,
+                              int strength, int passes, ca_row_fn rowfn);
+
+void ca_denoise_neon(uint8_t *data, int stride, int x0, int y0, int w, int h,
+                     int strength, int passes)
+{
+    if (!data || w < 3 || h < 3 || strength <= 0) return;
+    if (strength > 200) strength = 200;
+    ca_denoise_stream(data, stride, x0, y0, w, h, strength, passes, ca_denoise_row_neon);
+}

@@ -638,6 +638,30 @@ do
     ui2.ui.paging = false -- EPUB
     local inst2 = setmetatable({ ui = ui2.ui }, { __index = inst })
     assert(inst2:blockHold() == false, "reflowable doc falls through to native hold")
+
+    -- 长按角区在 KOReader 手势设置里绑定了动作（如截图）时必须放行，
+    -- 否则全局 hold 屏蔽区会先吞掉事件，角区手势永远收不到。
+    local function inBottomRight(ev)
+        return ev and ev.pos and ev.pos.x > 700 and ev.pos.y > 1100
+    end
+    ui._zones = {
+        hold_bottom_right_corner = { gs_range = { match = function(_, ev) return inBottomRight(ev) end } },
+        hold_top_left_corner = { gs_range = { match = function() return false end } },
+    }
+    ui.gestures = {
+        ignore_hold_corners = false,
+        gestures = { hold_top_right_corner = { { action = "refresh_content" } } },
+    }
+    local corner_hold = { ges = "hold", pos = { x = 790, y = 1190 } }
+    assert(inst:blockHold(corner_hold) == true, "configured gesture in another corner does not disable blocking here")
+    ui.gestures.gestures.hold_bottom_right_corner = { { action = "screenshot" } }
+    assert(inst:blockHold(corner_hold) == false, "configured hold-corner gesture must be let through (screenshot)")
+    assert(hold_zones.hold.handler(corner_hold) == false, "registered hold zone handler must also let it through")
+    assert(inst:blockHold({ ges = "hold", pos = { x = 400, y = 600 } }) == true, "hold outside configured corner still blocked")
+    ui.gestures.ignore_hold_corners = true
+    assert(inst:blockHold(corner_hold) == true, "ignore_hold_corners on -> gesture will not run, block again")
+    ui.gestures.ignore_hold_corners = false
+    assert(inst:blockHold({ ges = "hold" }) == true, "hold without pos still blocked")
 end
 
 -- 15) 普通横屏翻页：临时清零 zoom_overlap 让每次平移整屏，调用后恢复
@@ -799,7 +823,7 @@ do
     assert(bb7._buf[100] == 0, "fallback dark-percentile must crush 70 to 0, got " .. bb7._buf[100])
     assert(bb7._buf[9500] == 255, "white stays 255")
 
-    -- 默认关闭；菜单开关切换
+    -- 默认开启；开关切换
     SAVED.comicassistant_auto_gray = nil
     local inst3 = newInstance()
     assert(inst3:autoGrayEnabled() == true, "auto gray default on")
@@ -878,7 +902,7 @@ do
     ui2.view:drawSinglePage(bb4, 0, 0)
     assert(bb4._buf[10 * 800 + 399] == 0, "drawSinglePage hook must apply sharpen")
 
-    -- 默认关闭；开关切换
+    -- 默认开启；开关切换
     SAVED.comicassistant_sharpen = nil
     local inst3 = newInstance()
     inst3:installMenuCloseHook()
@@ -917,6 +941,195 @@ do
     SAVED.comicassistant_sharpen_level = 1
     SAVED.comicassistant_sharpen_strength = 50
     assert(inst:sharpenStrength() == 50, "level 1 = 50%")
+end
+
+-- 17c) 实时降噪（Lua 回退路径）：平坦区噪点收敛、边缘/渐变/边界保持、强度插值、默认开启
+do
+    local ffi = require("ffi")
+    pcall(ffi.cdef, "typedef unsigned char uint8_t;")
+    local function makeBB(w, h)
+        local buf = ffi.new("uint8_t[?]", w * h)
+        local bb = {
+            data = ffi.cast("void*", buf),
+            w = w, h = h, stride = w,
+            getType = function() return 1 end,
+            getInverse = function() return 0 end,
+            getWidth = function() return w end,
+            getHeight = function() return h end,
+        }
+        bb._buf = buf
+        return bb
+    end
+
+    SAVED.comicassistant_denoise = true
+    SAVED.comicassistant_denoise_strength = 100
+    SAVED.comicassistant_denoise_twice = nil
+    local inst = newInstance()
+    assert(inst.native == nil, "lua fallback path expected here")
+
+    -- 平坦噪声区：128 ± 12 伪随机 → 强度 100 后每点趋近 3x3 合格邻居均值，中心点不变（已是均值附近）
+    local w, h = 64, 64
+    local bb = makeBB(w, h)
+    math.randomseed(7)
+    for i = 0, w * h - 1 do bb._buf[i] = 128 + math.random(-12, 12) end
+    local src = ffi.new("uint8_t[?]", w * h)
+    ffi.copy(src, bb._buf, w * h)
+    assert(inst:applyDenoiseRect(bb, 0, 0, w, h) == true, "denoise should process")
+    local changed, reduced = 0, 0
+    for i = 0, w * h - 1 do
+        if bb._buf[i] ~= src[i] then changed = changed + 1 end
+    end
+    assert(changed > w * h * 0.8, "strength 100 must smooth most noisy pixels, changed=" .. changed)
+    -- 边界行列不动
+    for x = 0, w - 1 do
+        assert(bb._buf[x] == src[x], "top border untouched")
+        assert(bb._buf[(h - 1) * w + x] == src[(h - 1) * w + x], "bottom border untouched")
+    end
+    for y = 0, h - 1 do
+        assert(bb._buf[y * w] == src[y * w], "left border untouched")
+        assert(bb._buf[y * w + w - 1] == src[y * w + w - 1], "right border untouched")
+    end
+
+    -- 边缘保持：40 | 210 硬边，跨边邻居差值 170 > 24 被排除 → 两侧原值不变
+    local be = makeBB(64, 64)
+    for y = 0, 63 do for x = 0, 63 do be._buf[y * 64 + x] = (x < 32) and 40 or 210 end end
+    assert(inst:applyDenoiseRect(be, 0, 0, 64, 64) == true)
+    assert(be._buf[10 * 64 + 31] == 40 and be._buf[10 * 64 + 32] == 210, "hard edge preserved")
+
+    -- 线性渐变：对称邻域均值等于中心 → 完全不变
+    local br = makeBB(64, 32)
+    for y = 0, 31 do for x = 0, 63 do br._buf[y * 64 + x] = x * 4 end end
+    local rc = ffi.new("uint8_t[?]", 64 * 32)
+    ffi.copy(rc, br._buf, 64 * 32)
+    assert(inst:applyDenoiseRect(br, 0, 0, 64, 32) == true)
+    for y = 1, 30 do for x = 1, 62 do
+        assert(br._buf[y * 64 + x] == rc[y * 64 + x], "linear ramp must stay untouched at " .. x .. "," .. y)
+    end end
+
+    -- 强度 50%：向均值插值一半，变化幅度应小于 100%
+    SAVED.comicassistant_denoise_strength = 50
+    local bs = makeBB(64, 64)
+    math.randomseed(7)
+    for i = 0, 64 * 64 - 1 do bs._buf[i] = 128 + math.random(-12, 12) end
+    assert(inst:applyDenoiseRect(bs, 0, 0, 64, 64) == true)
+    local same_as_full, total = 0, 0
+    for y = 1, 62 do for x = 1, 62 do
+        total = total + 1
+        if bs._buf[y * 64 + x] == bb._buf[y * 64 + x] then same_as_full = same_as_full + 1 end
+    end end
+    assert(same_as_full < total * 0.5, "50% blend must differ from 100% on most pixels")
+
+    -- 强度 0：等同关闭，不改像素
+    SAVED.comicassistant_denoise_strength = 0
+    local bz = makeBB(64, 64)
+    for i = 0, 64 * 64 - 1 do bz._buf[i] = 120 + (i % 7) end
+    assert(inst:applyDenoiseRect(bz, 0, 0, 64, 64) == false, "strength 0 must skip")
+
+    -- 上限 200：超过按 200 处理
+    SAVED.comicassistant_denoise_strength = 250
+    assert(inst:denoiseStrength() == 200, "denoise strength clamps to 200 (got " .. tostring(inst:denoiseStrength()) .. ")")
+    SAVED.comicassistant_denoise_strength = 200
+    -- 100 以上不再线性过冲，而是放宽差值门限：竖条纹 200/160 交替（差 40）
+    -- 中心 200：100% 时门限 24 跨门被排除 → 保持 200；200% 时门限 48 纳入 160 邻居 → 降到 173
+    local function stripes()
+        local b = makeBB(32, 32)
+        for y = 0, 31 do for x = 0, 31 do b._buf[y * 32 + x] = (x % 2 == 0) and 200 or 160 end end
+        return b
+    end
+    SAVED.comicassistant_denoise_strength = 100
+    local b100 = stripes()
+    assert(inst:applyDenoiseRect(b100, 0, 0, 32, 32) == true)
+    assert(b100._buf[10 * 32 + 10] == 200, "100%% keeps gate 24: 40-level neighbour excluded, got " .. b100._buf[10 * 32 + 10])
+    SAVED.comicassistant_denoise_strength = 200
+    local b200 = stripes()
+    assert(inst:applyDenoiseRect(b200, 0, 0, 32, 32) == true)
+    assert(b200._buf[10 * 32 + 10] == 173, "200%% widens gate to 48: neighbour averaged, got " .. b200._buf[10 * 32 + 10])
+    -- 150%：门限 36，差 40 的邻居仍被排除（保持 200）
+    SAVED.comicassistant_denoise_strength = 150
+    local b150 = stripes()
+    assert(inst:applyDenoiseRect(b150, 0, 0, 32, 32) == true)
+    assert(b150._buf[10 * 32 + 10] == 200, "150%% gate 36 still excludes 40-level neighbour")
+    -- 200% 不会越过均值：平坦随机噪声区输出应落在邻居均值附近（不再是 100% 的过冲反相）
+    SAVED.comicassistant_denoise_strength = 200
+    local bo = makeBB(64, 64)
+    math.randomseed(7)
+    for i = 0, 64 * 64 - 1 do bo._buf[i] = 128 + math.random(-12, 12) end
+    assert(inst:applyDenoiseRect(bo, 0, 0, 64, 64) == true)
+    local sum200 = 0
+    for y = 1, 62 do for x = 1, 62 do
+        local v = bo._buf[y * 64 + x]
+        assert(v >= 116 and v <= 140, "200%% must not overshoot on flat noise (got " .. v .. ")")
+        sum200 = sum200 + v
+    end end
+    local mean200 = sum200 / (62 * 62)
+    assert(math.abs(mean200 - 128) < 1.5, "200%% flat noise mean must stay ~128, got " .. mean200)
+    SAVED.comicassistant_denoise_strength = 40
+
+    -- 默认开启；开关切换
+    SAVED.comicassistant_denoise = nil
+    SAVED.comicassistant_denoise_strength = nil
+    local inst3 = newInstance()
+    assert(inst3:denoiseEnabled() == true, "denoise default on")
+    assert(inst3:denoiseStrength() == 40, "denoise default strength 40")
+    inst3:toggleSetting("comicassistant_denoise")
+    assert(inst3:denoiseEnabled() == false, "toggle must turn denoise off")
+    inst3:toggleSetting("comicassistant_denoise")
+    assert(inst3:denoiseEnabled() == true, "toggle must turn denoise back on")
+
+    -- 两遍降噪（A+）：默认关闭，勾选/取消可切换
+    assert(inst3:denoiseTwiceEnabled() == false, "denoise twice default off")
+    inst3:toggleSetting("comicassistant_denoise_twice")
+    assert(inst3:denoiseTwiceEnabled() == true, "toggle must turn denoise twice on")
+    inst3:toggleSetting("comicassistant_denoise_twice")
+    assert(inst3:denoiseTwiceEnabled() == false, "toggle must turn denoise twice off")
+
+    -- 两遍 == 同一像素缓冲上连续单遍跑两次（逐像素一致）
+    SAVED.comicassistant_denoise = true
+    SAVED.comicassistant_denoise_strength = 40
+    SAVED.comicassistant_denoise_twice = true
+    local b2 = makeBB(64, 64)
+    math.randomseed(31)
+    for i = 0, 64 * 64 - 1 do b2._buf[i] = 128 + math.random(-12, 12) end
+    -- 混入一条硬边，检验边缘附近第二遍行为
+    for y = 0, 63 do for x = 40, 63 do b2._buf[y * 64 + x] = 200 end end
+    local b1 = makeBB(64, 64)
+    ffi.copy(b1._buf, b2._buf, 64 * 64)
+    assert(inst:applyDenoiseRect(b2, 0, 0, 64, 64) == true, "two-pass denoise should process")
+    SAVED.comicassistant_denoise_twice = false
+    assert(inst:applyDenoiseRect(b1, 0, 0, 64, 64) == true, "first single pass")
+    assert(inst:applyDenoiseRect(b1, 0, 0, 64, 64) == true, "second single pass")
+    local pdiff, pdiff_from_src = 0, 0
+    for i = 0, 64 * 64 - 1 do
+        if b2._buf[i] ~= b1._buf[i] then pdiff = pdiff + 1 end
+    end
+    assert(pdiff == 0, "two-pass must equal two sequential single passes, diffs=" .. pdiff)
+    -- 两遍比单遍改动更多像素（第二遍清理 2px 范围内残留）
+    SAVED.comicassistant_denoise_twice = false
+    local bsingle = makeBB(64, 64)
+    math.randomseed(31)
+    for i = 0, 64 * 64 - 1 do bsingle._buf[i] = 128 + math.random(-12, 12) end
+    for y = 0, 63 do for x = 40, 63 do bsingle._buf[y * 64 + x] = 200 end end
+    assert(inst:applyDenoiseRect(bsingle, 0, 0, 64, 64) == true)
+    local srcB = makeBB(64, 64)
+    math.randomseed(31)
+    for i = 0, 64 * 64 - 1 do srcB._buf[i] = 128 + math.random(-12, 12) end
+    for y = 0, 63 do for x = 40, 63 do srcB._buf[y * 64 + x] = 200 end end
+    local ch1, ch2 = 0, 0
+    for i = 0, 64 * 64 - 1 do
+        if bsingle._buf[i] ~= srcB._buf[i] then ch1 = ch1 + 1 end
+        if b2._buf[i] ~= srcB._buf[i] then ch2 = ch2 + 1 end
+    end
+    assert(ch2 > ch1, "two-pass must change more pixels than single pass: " .. ch2 .. " vs " .. ch1)
+    -- 两遍也保持边界行列不动
+    for x = 0, 63 do
+        assert(b2._buf[x] == srcB._buf[x], "two-pass top border untouched")
+        assert(b2._buf[63 * 64 + x] == srcB._buf[63 * 64 + x], "two-pass bottom border untouched")
+    end
+    for y = 0, 63 do
+        assert(b2._buf[y * 64] == srcB._buf[y * 64], "two-pass left border untouched")
+        assert(b2._buf[y * 64 + 63] == srcB._buf[y * 64 + 63], "two-pass right border untouched")
+    end
+    SAVED.comicassistant_denoise_twice = nil
 end
 
 -- 18) 原生加速库：存在则验证与 Lua 路径结果一致（cwd 应为插件目录）
@@ -962,6 +1175,70 @@ do
         assert(inst:applyAutoGrayRect(bb2, 0, 0, 64, 64) == true)
         assert(bb2._buf[64] == 0, "native auto gray ink → 0, got " .. bb2._buf[64])
         assert(bb2._buf[0] == 255, "native auto gray white stays 255")
+
+        -- 降噪：原生（C/NEON）与 Lua 回退逐像素一致
+        SAVED.comicassistant_denoise = true
+        SAVED.comicassistant_denoise_strength = 40
+        local inst_lua = newInstance()
+        inst_lua.native = nil
+        local bn = makeBB(64, 64, 0)
+        local bn_ref = makeBB(64, 64, 0)
+        math.randomseed(99)
+        for i = 0, 64 * 64 - 1 do
+            local v = 130 + math.random(-20, 20)
+            bn._buf[i] = v; bn_ref._buf[i] = v
+        end
+        if inst._native_denoise then
+            assert(inst:applyDenoiseRect(bn, 0, 0, 64, 64) == true, "native denoise should process")
+        else
+            assert(inst:applyDenoiseRect(bn, 0, 0, 64, 64) == true, "lua denoise fallback should process")
+        end
+        assert(inst_lua:applyDenoiseRect(bn_ref, 0, 0, 64, 64) == true)
+        local ndiff = 0
+        for i = 0, 64 * 64 - 1 do
+            if bn._buf[i] ~= bn_ref._buf[i] then ndiff = ndiff + 1 end
+        end
+        assert(ndiff == 0, "native denoise must equal lua path, diffs=" .. ndiff)
+
+        -- 两遍降噪：原生与 Lua 回退同样逐像素一致（含边界与内部）
+        SAVED.comicassistant_denoise_twice = true
+        local bn2 = makeBB(64, 64, 0)
+        local bn2_ref = makeBB(64, 64, 0)
+        math.randomseed(77)
+        for i = 0, 64 * 64 - 1 do
+            local v = 130 + math.random(-20, 20)
+            bn2._buf[i] = v; bn2_ref._buf[i] = v
+        end
+        for r = 0, 63 do for c = 44, 63 do bn2._buf[r * 64 + c] = 220; bn2_ref._buf[r * 64 + c] = 220 end end
+        assert(inst:applyDenoiseRect(bn2, 0, 0, 64, 64) == true, "native two-pass denoise should process")
+        assert(inst_lua:applyDenoiseRect(bn2_ref, 0, 0, 64, 64) == true)
+        local ndiff2 = 0
+        for i = 0, 64 * 64 - 1 do
+            if bn2._buf[i] ~= bn2_ref._buf[i] then ndiff2 = ndiff2 + 1 end
+        end
+        assert(ndiff2 == 0, "native two-pass denoise must equal lua path, diffs=" .. ndiff2)
+        SAVED.comicassistant_denoise_twice = nil
+
+        -- 150% / 200%（门限放宽路径）：原生 NEON 与 Lua 回退同样逐像素一致
+        SAVED.comicassistant_denoise_twice = nil
+        for _, st in ipairs({ 150, 200 }) do
+            SAVED.comicassistant_denoise_strength = st
+            local bx = makeBB(64, 64, 0)
+            local bx_ref = makeBB(64, 64, 0)
+            math.randomseed(123 + st)
+            for i = 0, 64 * 64 - 1 do
+                local v = 140 + math.random(-30, 30)
+                bx._buf[i] = v; bx_ref._buf[i] = v
+            end
+            assert(inst:applyDenoiseRect(bx, 0, 0, 64, 64) == true, "native denoise " .. st .. "% should process")
+            assert(inst_lua:applyDenoiseRect(bx_ref, 0, 0, 64, 64) == true)
+            local dx = 0
+            for i = 0, 64 * 64 - 1 do
+                if bx._buf[i] ~= bx_ref._buf[i] then dx = dx + 1 end
+            end
+            assert(dx == 0, "native denoise at " .. st .. "% must equal lua path, diffs=" .. dx)
+        end
+        SAVED.comicassistant_denoise_strength = 40
     end
 end
 
@@ -1010,6 +1287,7 @@ do
     SAVED.comicassistant_auto_gray = false
     SAVED.comicassistant_sharpen = true
     SAVED.comicassistant_sharpen_level = 4  -- 200%
+    SAVED.comicassistant_denoise = false
     local render_calls = 0
     local bb_stub = { getType = function() return 1 end, getWidth = function() return 64 end,
                       getHeight = function() return 64 end, getInverse = function() return 0 end,
@@ -1025,7 +1303,15 @@ do
     inst:installRenderPageHook()
     assert(inst:cacheEnhanceEnabled() == true, "cache enhance default on when explicitly enabled")
     local sig = inst:enhanceSig(0)
-    assert(sig == "ca|0|200|0", "signature must encode ag/sh/inverse, got " .. sig)
+    assert(sig == "ca|0|0|200|0|0", "signature must encode ag/denoise/sh/twice/inverse, got " .. sig)
+    SAVED.comicassistant_denoise = true
+    SAVED.comicassistant_denoise_twice = nil
+    assert(inst:enhanceSig(0):find("|40|200|0|0$"), "twice off keeps tw=0 in signature")
+    SAVED.comicassistant_denoise_twice = true
+    assert(inst:enhanceSig(0):find("|40|200|1|0$"), "twice on flips tw=1 in signature (cache invalidated)")
+    SAVED.comicassistant_denoise = false
+    assert(inst:enhanceSig(0):find("|0|200|0|0$"), "twice ignored when denoise is off")
+    SAVED.comicassistant_denoise_twice = nil
 
     -- 第一次：渲染 + 增强 + 缓存；第二次：命中缓存不再渲染
     local t1 = doc:renderPage(1, nil, 1, 0, 1, 1)
@@ -1114,31 +1400,41 @@ do
     end
     assert(has_swipe_item, "swipe full refresh menu item present")
     local st = root.sub_item_table
-    assert(#st == 10, "submenu items: 6 quality + split coef + re-detect + gesture submenu + compat formats + about, got " .. #st)
+    assert(#st == 13 and st.max_per_page >= #st, "submenu items: 6 quality (auto gray/denoise/twice/sharpen + strengths) + webtoon + split coef + re-detect + gesture submenu + compat formats + about, got " .. #st)
     -- 兼容漫画格式：在手势子菜单之后、关于之前，默认开，点击切换设置键（provider 未在桩环境加载时菜单仍可用）
     SAVED.comicassistant_compat_formats = nil
-    assert(st[9].text:find("兼容漫画格式") and st[9].checked_func() == true, "compat formats item before about, default on")
-    st[9].callback()
-    assert(SAVED.comicassistant_compat_formats == false and st[9].checked_func() == false, "compat formats toggle off")
-    st[9].callback()
+    assert(st[12].text:find("兼容漫画格式") and st[12].checked_func() == true, "compat formats item before about, default on")
+    st[12].callback()
+    assert(SAVED.comicassistant_compat_formats == false and st[12].checked_func() == false, "compat formats toggle off")
+    st[12].callback()
     assert(SAVED.comicassistant_compat_formats == true, "compat formats toggle back on")
     SAVED.comicassistant_auto_gray = true
+    SAVED.comicassistant_denoise = true
+    SAVED.comicassistant_denoise_twice = nil
     SAVED.comicassistant_sharpen = true
     assert(st[1].checked_func() == true and type(st[2].text_func) == "function" and st[2].text_func():find("强度"),
            "auto gray strength right after auto gray")
     assert(st[3].checked_func() == true and type(st[4].text_func) == "function" and st[4].text_func():find("强度"),
+           "denoise strength right after denoise")
+    assert(st[5].text:find("降噪两遍") and st[5].checked_func() == false, "denoise twice toggle right after denoise strength, off by default")
+    st[5].callback()
+    assert(inst:denoiseTwiceEnabled() == true and st[5].checked_func() == true, "denoise twice menu callback turns it on")
+    st[5].callback()
+    assert(inst:denoiseTwiceEnabled() == false and st[5].checked_func() == false, "denoise twice menu callback turns it off")
+    SAVED.comicassistant_denoise_twice = nil
+    assert(st[6].checked_func() == true and type(st[7].text_func) == "function" and st[7].text_func():find("强度"),
            "sharpen strength right after sharpen")
     SAVED.comicassistant_auto_gray = false
-    assert(st[5].text == "长条漫自动检测分屏" and st[5].checked_func, "webtoon auto split menu item at index 5")
+    assert(st[8].text == "长条漫自动检测分屏" and st[8].checked_func, "webtoon auto split menu item at index 8")
     -- 分屏系数设定：单菜单项收拢两项，顶层显示当前值，子菜单分别设置
-    local coef = st[6]
+    local coef = st[9]
     assert(coef.text_func():find("分屏系数设定（最小 50%% / 最大 125%%）") and type(coef.sub_item_table) == "table"
         and #coef.sub_item_table == 2, "webtoon split coef item defaults 50/125")
     assert(coef.sub_item_table[1].text_func():find("最小分屏系数：50%%")
         and coef.sub_item_table[2].text_func():find("最大分屏系数：125%%"), "coef submenu shows both values")
-    -- 手势子菜单：6 个手势项收拢到 st[8]
-    local gs = st[8].sub_item_table
-    assert(st[8].text == "漫画手势选项" and type(gs) == "table" and #gs == 6, "gesture submenu with 6 items before compat formats")
+    -- 手势子菜单：6 个手势项收拢到 st[11]
+    local gs = st[11].sub_item_table
+    assert(st[11].text == "漫画手势选项" and type(gs) == "table" and #gs == 6, "gesture submenu with 6 items before compat formats")
     local gs_texts = {}
     for _, it in ipairs(gs) do gs_texts[it.text_func and it.text_func() or it.text] = true end
     assert(gs_texts["右侧上/下拉：旋转屏幕"] and gs_texts["横屏双指扩大/缩小：缩放页面（记忆横屏比例）"]
@@ -1162,7 +1458,7 @@ do
     SAVED.language = "en"
     bi:addToMainMenu(menu_items)
     assert(menu_items.comicassistant.text == "Comic Assistant", "English main menu title")
-    assert(menu_items.comicassistant.sub_item_table[9].text:find("Image%-comic formats"), "English submenu item (compat formats)")
+    assert(menu_items.comicassistant.sub_item_table[12].text:find("Image%-comic formats"), "English submenu item (compat formats)")
     assert(menu_items.comicassistant.sub_item_table[1].text:find("Real%-time auto grayscale"), "English submenu item")
     SAVED.language = "zh_CN"
     bi:addToMainMenu(menu_items)
